@@ -63,14 +63,23 @@ CASES = {
     "date_day_name": (
         f"{{{{ dbt_date.day_name({DATE}, short=True) }}}}",
         "Thu",
-        "default__day_name emits to_char(), which DuckDB does not have; "
-        "duckdb__ uses dayname()",
+        # default__ emits to_char(), which the PostgreSQL endpoint accepts.
+        None,
     ),
     "date_month_name": (
         f"{{{{ dbt_date.month_name({DATE}, short=True) }}}}",
         "Oct",
-        "default__month_name emits to_char(), which DuckDB does not have; "
-        "duckdb__ uses monthname()",
+        None,
+    ),
+    "date_day_name_long": (
+        f"{{{{ dbt_date.day_name({DATE}, short=False) }}}}",
+        "Thursday",
+        None,
+    ),
+    "date_month_name_long": (
+        f"{{{{ dbt_date.month_name({DATE}, short=False) }}}}",
+        "October",
+        None,
     ),
     "date_iso_week_start": (
         f"{{{{ dbt_date.iso_week_start({DATE}) }}}}",
