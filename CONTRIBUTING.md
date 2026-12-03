@@ -36,9 +36,8 @@ changie new
 ```
 
 Choose the category that best describes the change, write a concise
-user-oriented description, and enter the associated Linear issue identifier.
-If there is no Linear issue, enter the GitHub pull request number (for
-example, `123`) and it will link to the pull request instead.
+user-oriented description, and enter the associated GitHub issue or pull
+request number (for example, `123`).
 Commit the generated YAML file under `.changes/unreleased`.
 
 Do not edit `CHANGELOG.md` or the version in `pyproject.toml` as part of an
