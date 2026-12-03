@@ -71,6 +71,16 @@ CASES = {
         "Oct",
         None,
     ),
+    "date_day_name_long": (
+        f"{{{{ dbt_date.day_name({DATE}, short=False) }}}}",
+        "Thursday",
+        None,
+    ),
+    "date_month_name_long": (
+        f"{{{{ dbt_date.month_name({DATE}, short=False) }}}}",
+        "October",
+        None,
+    ),
     "date_iso_week_start": (
         f"{{{{ dbt_date.iso_week_start({DATE}) }}}}",
         "2026-10-05",

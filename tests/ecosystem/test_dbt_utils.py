@@ -325,3 +325,52 @@ class TestDbtUtils:
             f"from {project.test_schema}.utils_introspection",
         )
         assert tuple(rows[0]) == (2, "new,paid", 880000)
+
+
+class TestDbtUtilsDeduplicateAfterCte:
+    """deduplicate called on a CTE name, the form the dbt_utils README shows.
+
+    Kept in its own class because the model fails to build, which would
+    otherwise fail TestDbtUtils' shared `built` fixture.
+    """
+
+    @pytest.fixture(scope="class")
+    def packages(self):
+        return {
+            "packages": [
+                {"package": "dbt-labs/dbt_utils", "version": [">=1.4.0", "<2.0.0"]}
+            ]
+        }
+
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {
+            "utils_deduplicate_cte.sql": """
+{{ config(materialized="table") }}
+with duplicated as (
+    select 1 as id, 1 as row_priority
+    union all
+    select 1 as id, 2 as row_priority
+)
+{{ dbt_utils.deduplicate(
+    relation="duplicated",
+    partition_by="id",
+    order_by="row_priority asc",
+) }}
+"""
+        }
+
+    @pytest.mark.xfail(
+        reason="default__deduplicate opens with its own `with`, so following a "
+        "CTE emits two `with` clauses; needs a motherduck__ variant using "
+        "`qualify`, as duckdb supports",
+        strict=True,
+    )
+    def test_deduplicate_after_cte(self, project):
+        run_dbt(["deps"])
+        run_dbt(["run"])
+        rows = project.run_sql(
+            f"select id, row_priority from {project.test_schema}.utils_deduplicate_cte",
+            fetch="all",
+        )
+        assert [tuple(row) for row in rows] == [(1, 1)]

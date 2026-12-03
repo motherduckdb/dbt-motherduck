@@ -21,6 +21,7 @@ macros in the packages rather than as shims here, which would force a
 | dbt_date | `week_end` | runs clean, answers wrong: follows `week_start`, a day late |
 | dbt_expectations | `regexp_instr` | emits `regexp_instr()`; `duckdb__` uses `regexp_matches()` |
 | audit_helper | `quick_are_queries_identical` | raises for any adapter without a branch |
+| dbt_utils | `deduplicate` | opens its own `with`, so it fails after a CTE; needs a `motherduck__` using `qualify` |
 
 Do `convert_timezone` first: `now()` calls it and `today`/`tomorrow`/`yesterday`
 route through `now()`, so it breaks every dbt_date macro called without an

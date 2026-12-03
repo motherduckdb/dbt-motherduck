@@ -57,7 +57,11 @@ jobs:
       # red run reproducible against the exact versions that were resolved.
       - name: Report resolved package versions
         if: always()
-        run: find "$RUNNER_TEMP/pytest" -name package-lock.yml -exec sh -c 'echo "== $1"; cat "$1"' _ {} \;
+        # The guard covers a run that failed before pytest made its basetemp;
+        # dbt_packages is skipped because packages ship their own test locks.
+        run: |
+          [ -d "$RUNNER_TEMP/pytest" ] || exit 0
+          find "$RUNNER_TEMP/pytest" -name package-lock.yml -not -path '*/dbt_packages/*' -exec sh -c 'echo "== $1"; cat "$1"' _ {} \;
 
   notify-failure:
     name: Send Slack notification on failure
