@@ -49,12 +49,15 @@ jobs:
       # Only the native database type: these tests are about package SQL, and
       # running them twice would double the Hub traffic for no extra signal.
       - name: Run ecosystem tests
-        run: uv run --no-sync pytest -m ecosystem -ra -n 4 --database-type native
+        # A fixed basetemp so the step below can find each project's package-lock.yml.
+        run: >-
+          uv run --no-sync pytest -m ecosystem -ra -n 4 --database-type native
+          --basetemp "$RUNNER_TEMP/pytest"
       # Each project installs its own copy of dbt_packages; keeping them makes a
       # red run reproducible against the exact versions that were resolved.
       - name: Report resolved package versions
         if: always()
-        run: find . -name package-lock.yml -not -path "./.venv/*" -exec sh -c 'echo "== $1"; cat "$1"' _ {} \;
+        run: find "$RUNNER_TEMP/pytest" -name package-lock.yml -exec sh -c 'echo "== $1"; cat "$1"' _ {} \;
 
   notify-failure:
     name: Send Slack notification on failure

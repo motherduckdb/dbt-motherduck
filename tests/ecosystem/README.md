@@ -15,8 +15,6 @@ macros in the packages rather than as shims here, which would force a
 | package | macro | `default__` behaviour |
 | --- | --- | --- |
 | dbt_date | `convert_timezone` | emits `convert_timezone()`, absent in DuckDB |
-| dbt_date | `day_name` | emits `to_char()`; `duckdb__` uses `dayname()` |
-| dbt_date | `month_name` | emits `to_char()`; `duckdb__` uses `monthname()` |
 | dbt_date | `iso_week_start` | `date_trunc('isoweek', ...)`, specifier not recognised |
 | dbt_date | `iso_week_of_year` | `date_part('isoweek', ...)`, specifier not recognised |
 | dbt_date | `week_start` | runs clean, answers wrong: Monday-based, contract is Sunday-based |

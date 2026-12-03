@@ -42,15 +42,20 @@ select
 from {{ ref("utils_orders") }}
 """
 
+DUPLICATED_SQL = """
+{{ config(materialized="table") }}
+select id, status, 1 as row_priority from {{ ref("utils_orders") }}
+union all
+select id, status, 2 as row_priority from {{ ref("utils_orders") }}
+"""
+
+# default__deduplicate opens with its own `with`, so the relation it wraps has
+# to be a real model: placing the call after a CTE of ours emits two `with`
+# clauses back to back, which no database parses.
 DEDUPLICATE_SQL = """
 {{ config(materialized="table") }}
-with duplicated as (
-    select id, status, 1 as row_priority from {{ ref("utils_orders") }}
-    union all
-    select id, status, 2 as row_priority from {{ ref("utils_orders") }}
-)
 {{ dbt_utils.deduplicate(
-    relation="duplicated",
+    relation=ref("utils_duplicated"),
     partition_by="id",
     order_by="row_priority asc",
 ) }}
@@ -204,6 +209,7 @@ class TestDbtUtils:
         return {
             "utils_star.sql": STAR_SQL,
             "utils_surrogate_key.sql": SURROGATE_KEY_SQL,
+            "utils_duplicated.sql": DUPLICATED_SQL,
             "utils_deduplicate.sql": DEDUPLICATE_SQL,
             "utils_union.sql": UNION_SQL,
             "utils_unpivot.sql": UNPIVOT_SQL,
@@ -218,7 +224,7 @@ class TestDbtUtils:
     def built(self, project):
         run_dbt(["deps"])
         assert len(run_dbt(["seed"])) == 3
-        assert len(run_dbt(["run"])) == 9
+        assert len(run_dbt(["run"])) == 10
         return project
 
     def query(self, project, sql):

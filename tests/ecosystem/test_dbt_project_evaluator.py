@@ -46,8 +46,10 @@ class TestDbtProjectEvaluator:
         run_dbt(["deps"])
         run_dbt(["run"])
 
+        # The package's tests are severity warn, so the build can come back
+        # either way; the per-node check below is the real assertion.
         results = run_dbt(
-            ["build", "--select", "package:dbt_project_evaluator"], expect_pass=False
+            ["build", "--select", "package:dbt_project_evaluator"], expect_pass=None
         )
 
         failed = [
