@@ -6,7 +6,7 @@ changelogPath: CHANGELOG.md
 versionExt: md
 versionFormat: '## dbt-motherduck {{.Version}} - {{.Time.Format "January 02, 2006"}}'
 kindFormat: '### {{.Kind}}'
-changeFormat: '- {{.Body}} ([{{.Custom.Issue}}](https://linear.app/mother-duck/issue/{{.Custom.Issue}}))'
+changeFormat: '- {{.Body}} ({{if hasPrefix "#" .Custom.Issue}}[{{.Custom.Issue}}](https://github.com/motherduckdb/dbt-motherduck/pull/{{trimPrefix "#" .Custom.Issue}}){{else}}[{{.Custom.Issue}}](https://linear.app/mother-duck/issue/{{.Custom.Issue}}){{end}})'
 kinds:
   - label: Breaking Changes
   - label: Features
@@ -16,7 +16,7 @@ kinds:
   - label: Security
 custom:
   - key: Issue
-    label: Linear issue identifier (for example, ECO-1234)
+    label: Linear issue identifier (for example, ECO-1234) or GitHub PR number (for example, "#123")
     type: string
     minLength: 1
 newlines:
