@@ -64,10 +64,12 @@
     {% endif %}
     {% do to_drop.append(temp_relation) %}
     {% do adapter.expand_target_column_types(from_relation=temp_relation, to_relation=target_relation) %}
+    {% do motherduck__mv_prepare_schema_sync(on_schema_change, temp_relation, existing_relation) %}
     {% set dest_columns = process_schema_changes(on_schema_change, temp_relation, existing_relation) %}
     {% if not dest_columns %}
       {% set dest_columns = adapter.get_columns_in_relation(existing_relation) %}
     {% endif %}
+    {% do motherduck__mv_check_incremental_strategy(target_relation, strategy) %}
     {% set build_sql = strategy_macro({
         'target_relation': target_relation,
         'temp_relation': temp_relation,
@@ -88,9 +90,14 @@
     {{ adapter.rename_relation(intermediate_relation, target_relation) }}
   {% elif existing_relation and full_refresh_mode %}
     {% do drop_indexes_on_relation(target_relation) %}
-    {% do adapter.rename_relation(target_relation, backup_relation) %}
-    {% do adapter.rename_relation(intermediate_relation, target_relation) %}
-    {% do to_drop.append(backup_relation) %}
+    {#-- A table with materialized_view triggers can't be renamed; it may be reloaded in place instead --#}
+    {% if motherduck__mv_prepare_replace(existing_relation, intermediate_relation) %}
+      {% do to_drop.append(intermediate_relation) %}
+    {% else %}
+      {% do adapter.rename_relation(target_relation, backup_relation) %}
+      {% do adapter.rename_relation(intermediate_relation, target_relation) %}
+      {% do to_drop.append(backup_relation) %}
+    {% endif %}
   {% endif %}
   {% do apply_grants(target_relation, grant_config, should_revoke=should_revoke(existing_relation, full_refresh_mode)) %}
   {% if existing_relation is none or existing_relation.is_view or full_refresh_mode %}

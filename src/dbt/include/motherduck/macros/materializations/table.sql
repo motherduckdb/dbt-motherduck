@@ -48,10 +48,16 @@
   {% if existing_relation is not none %}
       {#-- Drop indexes before renaming to avoid dependency errors --#}
       {% do drop_indexes_on_relation(existing_relation) %}
-      {{ adapter.rename_relation(existing_relation, backup_relation) }}
   {% endif %}
 
-  {{ adapter.rename_relation(intermediate_relation, target_relation) }}
+  {#-- A table with materialized_view triggers can't be renamed; it may be reloaded in place instead --#}
+  {% set reloaded_in_place = motherduck__mv_prepare_replace(existing_relation, intermediate_relation) %}
+  {% if not reloaded_in_place %}
+    {% if existing_relation is not none %}
+      {{ adapter.rename_relation(existing_relation, backup_relation) }}
+    {% endif %}
+    {{ adapter.rename_relation(intermediate_relation, target_relation) }}
+  {% endif %}
 
   {% do create_indexes(target_relation) %}
 
@@ -66,6 +72,9 @@
 
   -- finally, drop the existing/backup relation after the commit
   {{ drop_relation_if_exists(backup_relation) }}
+  {% if reloaded_in_place %}
+    {{ drop_relation_if_exists(intermediate_relation) }}
+  {% endif %}
 
   {{ run_hooks(post_hooks, inside_transaction=False) }}
 
