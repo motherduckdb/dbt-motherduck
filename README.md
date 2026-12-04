@@ -41,6 +41,7 @@ dwh:
 - [DuckLake](docs/ducklake.md): partitioning, sort order, and supported options.
 - [Reading and writing external files](docs/external-files.md): remote sources and exports.
 - [Python models](docs/python-models.md): running models on MotherDuck Flights.
+- [Materialized views](docs/materialized-views.md): tables kept current by DuckDB triggers (not usable until MotherDuck enables triggers).
 - [Coming from dbt-duckdb](docs/coming-from-dbt-duckdb.md): overview of the few caveats that might impact you if you are migrating a project from `dbt-duckdb`.
 
 For general dbt concepts, project configuration, and commands, see the [dbt documentation](https://docs.getdbt.com/docs/introduction).

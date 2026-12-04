@@ -37,6 +37,12 @@ class MotherDuckRelation(BaseRelation):
                 )
                 if key in config
             ]
+            if config.get("materialized") == "materialized_view":
+                misplaced += [
+                    key
+                    for key in ("refresh", "refresh_key", "refresh_strategy")
+                    if key in config
+                ]
             if misplaced:
                 raise ParsingError(
                     "These configuration options must be set under config.meta in dbt-motherduck: "
