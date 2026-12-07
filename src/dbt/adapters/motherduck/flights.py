@@ -3,7 +3,7 @@
 # The Postgres endpoint has no local Python runtime. A Flight is a single-file
 # Python program MotherDuck runs in its own container. dbt's compiled model
 # already defines model() and dbtObj(); py_write_table adds materialize(); the
-# generated main() opens duckdb.connect("md:") and runs both. The worker drives
+# generated main() connects to the profile database and runs both. The worker drives
 # that lifecycle with MD_*_FLIGHT SQL on its own connection, then renames or
 # merges the table the Flight committed.
 import re
@@ -58,13 +58,14 @@ FLIGHT_ENTRYPOINT = """
 
 # --- dbt-motherduck flight entrypoint (generated) ---
 __dbt_settings = {settings!r}
+__dbt_database = {database!r}
 __dbt_attach = {attach!r}
 
 
 def __dbt_prepare(cursor):
     for statement in __dbt_settings:
         cursor.execute(statement)
-    # md: does not attach the worker's databases. Qualified refs need them.
+    # The session starts with the profile database only. Qualified refs need the rest.
     for statement in __dbt_attach:
         cursor.execute(statement)
 
@@ -72,7 +73,12 @@ def __dbt_prepare(cursor):
 def main():
     import duckdb as _duckdb
 
-    con = _duckdb.connect("md:")
+    # Single attach mode, like the dbt worker sessions. In workspace mode a share
+    # from attach_databases would stay attached to the workspace, and would not be
+    # attached at all when the workspace already has a database with its name.
+    con = _duckdb.connect(
+        "md:" + __dbt_database, config={{"motherduck_attach_mode": "single"}}
+    )
     __dbt_prepare(con)
 
     def load_df_function(table_name):
@@ -167,10 +173,17 @@ def build_source(
     compiled_code: str,
     settings: dict[str, Any] | None = None,
     databases: list[str] | None = None,
+    *,
+    database: str,
 ) -> str:
-    """Turn a model's compiled Python into a Flight entrypoint."""
+    """Turn a model's compiled Python into a Flight entrypoint.
+
+    `database` is the profile database the Flight connects to, and `databases`
+    is everything else its session attaches.
+    """
     entrypoint = FLIGHT_ENTRYPOINT.format(
         settings=settings_statements(settings),
+        database=database,
         attach=attach_statements(databases),
     )
     source = compiled_code.lstrip() + entrypoint
@@ -296,8 +309,11 @@ class FlightRunner:
         config,
         settings: dict[str, Any] | None = None,
         canceled: Callable[[], bool] | None = None,
+        *,
+        database: str,
     ):
         self._config = config
+        self._database = database
         self._settings = settings
         self._canceled = canceled
         self._flight_ids: dict[str, str] = {}
@@ -312,7 +328,9 @@ class FlightRunner:
     ) -> AdapterResponse:
         name = self.flight_name(parsed_model)
         spec = FlightSpec(
-            source=build_source(compiled_code, self._settings, databases),
+            source=build_source(
+                compiled_code, self._settings, databases, database=self._database
+            ),
             requirements=build_requirements(parsed_model, self._config),
             instance_type=self.instance_type(parsed_model),
             access_token_name=self._config.access_token_name,

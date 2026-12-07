@@ -334,6 +334,7 @@ class MotherDuckAdapter(SQLAdapter):
                     credentials.flights or FlightConfig(),
                     settings=credentials.settings,
                     canceled=self.connections.invocation_canceled.is_set,
+                    database=credentials.database,
                 )
             return self._flight_runner
 
