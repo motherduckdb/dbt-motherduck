@@ -25,6 +25,13 @@ export MOTHERDUCK_TEST_RUN_ID="$(whoami)-local-$(date +%s)"
 uv run pytest
 ```
 
+Python models run on MotherDuck Flights, so their tests fail on an account that
+does not have Flights. Leave them out with the `flights` marker:
+
+```shell
+uv run pytest -m "not flights"
+```
+
 ## Changelog entries
 
 Pull requests that change adapter source code or package metadata must include a
