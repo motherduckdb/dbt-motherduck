@@ -43,7 +43,11 @@ def triggers_supported(project):
             return False, str(err)
         raise
     finally:
-        project.run_sql(f"drop table if exists {s}.__dbt_mv_probe cascade")
+        # DuckLake rejects DROP ... CASCADE, so drop the trigger first
+        project.run_sql(
+            f'drop trigger if exists "__dbt_mv_probe" on {s}.__dbt_mv_probe'
+        )
+        project.run_sql(f"drop table if exists {s}.__dbt_mv_probe")
         project.run_sql(f"drop table if exists {s}.__dbt_mv_probe_log")
     return True, None
 
@@ -93,7 +97,13 @@ select * from (values (1, 'north'), (2, 'north'), (3, 'east')) as t(customer_id,
 
 customers_new_column_sql = """
 {{ config(materialized='table') }}
-select *, 1 as extra
+select 1 as extra, *
+from (values (1, 'north'), (2, 'south'), (3, 'east')) as t(customer_id, region_code)
+"""
+
+customers_retyped_sql = """
+{{ config(materialized='table') }}
+select customer_id::bigint as customer_id, region_code
 from (values (1, 'north'), (2, 'south'), (3, 'east')) as t(customer_id, region_code)
 """
 
@@ -320,12 +330,26 @@ class TestMaterializedViewUpstreamTableRebuild(BaseMaterializedView):
         assert_triggers_are(project, "order_totals", 2, strategy)
         exercise_dml(project, "order_totals", ORDER_TOTALS_FULL_QUERY)
 
-        # Changed columns: dbt swaps the table, detaches the view and warns
+        # A new column (in another position): dbt adds it and still reloads in place
         write_file(
             customers_new_column_sql, project.project_root, "models", "customers.sql"
         )
+        run_dbt(["run", "-s", "customers"])
+        assert rows(project, f"select extra from {s}.customers limit 1") == [(1,)]
+        assert_triggers_are(project, "order_totals", 2, strategy)
+        exercise_dml(project, "order_totals", ORDER_TOTALS_FULL_QUERY)
+
+        # --full-refresh of a table is the same rebuild
+        run_dbt(["run", "-s", "customers", "--full-refresh"])
+        assert_triggers_are(project, "order_totals", 2, strategy)
+
+        # A retyped column: dbt swaps the table, detaches the view and warns
+        write_file(
+            customers_retyped_sql, project.project_root, "models", "customers.sql"
+        )
         _, log = run_dbt_and_capture(["run", "-s", "customers"])
         assert "can no longer be refreshed by trigger" in log
+        assert "column(s) customer_id, extra of" in log
         assert mv_triggers(project, "order_totals") == []
 
         # Rebuilding the view re-attaches it
@@ -577,3 +601,93 @@ class TestMaterializedViewConcurrentMergeViews:
         project.run_sql(f"delete from {s}.orders where order_id = 2")
         for mv in attached:
             assert_mv_current(project, mv, ORDER_TOTALS_BY_CUSTOMER_QUERY)
+
+
+seed_view_sql = """
+{{ config(materialized='materialized_view') }}
+select sum(price) as total from {{ ref('prices') }}
+"""
+
+
+@pytest.mark.usefixtures("requires_triggers")
+class TestMaterializedViewSeedUpstream:
+    @pytest.fixture(scope="class")
+    def seeds(self):
+        return {"prices.csv": "item,price\na,1\nb,2\n"}
+
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {"price_total.sql": seed_view_sql}
+
+    def total(self, project):
+        return rows(project, f"select total from {project.test_schema}.price_total")
+
+    def test_seed_rebuilds_keep_the_view_current(self, project):
+        strategy = default_strategy(project)
+        run_dbt(["seed"])
+        run_dbt(["run"])
+        assert self.total(project) == [(3,)]
+
+        # A re-seed truncates and reloads the table, which fires the triggers
+        write_file(
+            "item,price\na,1\nb,2\nc,10\n", project.project_root, "seeds", "prices.csv"
+        )
+        run_dbt(["seed"])
+        assert self.total(project) == [(13,)]
+
+        # --full-refresh reloads the table in place too, instead of dropping it
+        write_file("item,price\na,5\n", project.project_root, "seeds", "prices.csv")
+        run_dbt(["seed", "--full-refresh"])
+        assert_triggers_are(project, "price_total", 1, strategy)
+        assert self.total(project) == [(5,)]
+
+        # ...also when the seed gains a column
+        write_file(
+            "item,qty,price\na,1,5\nb,2,6\n",
+            project.project_root,
+            "seeds",
+            "prices.csv",
+        )
+        run_dbt(["seed", "--full-refresh"])
+        assert_triggers_are(project, "price_total", 1, strategy)
+        assert self.total(project) == [(11,)]
+
+        # A retyped column detaches the view with a warning instead of silently
+        write_file(
+            "item,qty,price\na,1,5.5\n", project.project_root, "seeds", "prices.csv"
+        )
+        _, log = run_dbt_and_capture(["seed", "--full-refresh"])
+        assert "can no longer be refreshed by trigger" in log
+        assert "column(s) price of" in log
+        assert mv_triggers(project, "price_total") == []
+
+        # Rebuilding the view re-attaches it
+        run_dbt(["run"])
+        assert_triggers_are(project, "price_total", 1, strategy)
+        assert self.total(project) == [(5.5,)]
+
+
+@pytest.mark.usefixtures("requires_triggers")
+class TestMaterializedViewIncrementalFullRefreshNewColumn:
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {
+            "events.sql": """
+{{ config(materialized='incremental', unique_key='id', incremental_strategy='delete+insert') }}
+select * {% if var('extra', false) %}, 'x' as note{% endif %}
+from (values (1, 10), (2, 20)) as t(id, v)
+""",
+            "event_totals.sql": """
+{{ config(materialized='materialized_view') }}
+select sum(v) as total from {{ ref('events') }}
+""",
+        }
+
+    def test_full_refresh_with_new_column_keeps_triggers(self, project):
+        run_dbt(["run"])
+        run_dbt(["run", "-s", "events", "--full-refresh", "--vars", "extra: true"])
+        s = project.test_schema
+        assert_triggers_are(project, "event_totals", 1, default_strategy(project))
+        assert rows(project, f"select note from {s}.events limit 1") == [("x",)]
+        project.run_sql(f"insert into {s}.events values (3, 5, 'y')")
+        assert rows(project, f"select total from {s}.event_totals") == [(35,)]

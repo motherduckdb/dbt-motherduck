@@ -46,6 +46,7 @@ def assert_placement_error(code, output, key):
         ("materialized_view", "refresh", "keyed"),
         ("materialized_view", "refresh_key", "id"),
         ("materialized_view", "refresh_strategy", "delete+insert"),
+        ("materialized_view", "refresh_key_upstreams", ["orders"]),
     ],
 )
 def test_root_config_rejected_during_parse(config_project, materialization, key, value):

@@ -28,6 +28,7 @@ Two settings control the refresh. `refresh` sets how much a write recomputes, an
 | `refresh_strategy` | `merge` | One `MERGE` trigger per event. Only rows whose values changed are written. |
 | | `delete+insert` | Two triggers per event: a `DELETE`, then an `INSERT` of the recomputed rows. |
 | `refresh_key` | a column or list | Columns that identify a row of the model. They must be unique in its output; dbt checks this when it builds the view. Required for `keyed`. With `full` and `merge`, it lets the refresh update changed rows instead of replacing every row. |
+| `refresh_key_upstreams` | a list of upstream names | Which upstreams are keyed: a model, seed or snapshot name, or `'source_name.table_name'` for a source. Defaults to every upstream that has all the `refresh_key` columns. Use it when an upstream has a column with the same name that means something else. |
 
 ```sql
 {{ config(
@@ -54,9 +55,9 @@ To drop a view's table by hand, drop its triggers first, or use `DROP TABLE ... 
 
 - **Upstreams:** every upstream must be a table in the same database as the view. Views, external files, other databases and other `materialized_view` models are rejected with an error, since triggers can't watch or reach them.
 - **Cost:** every write to an upstream pays for the refresh. A `full` refresh re-runs the whole model, so prefer `keyed`, or a plain `table`, for large or write-heavy upstreams.
-- **Upstream models:** a table with triggers can't be renamed, targeted by `MERGE INTO`, or have columns dropped. This changes how dbt rebuilds upstream models:
-  - A `table` model, or an `incremental` model run with `--full-refresh`, that keeps the same columns is reloaded in place (`DELETE` + `INSERT` in one transaction) instead of swapped. Its triggers fire and the views stay current.
-  - If its columns changed, dbt drops the triggers of the dependent views and warns. Those views keep their rows but stop updating until you rebuild them. A full `dbt run` does that, since they're downstream.
-  - `on_schema_change: sync_all_columns` that would drop or retype a column detaches the dependent views the same way.
+- **Upstream models:** a table with triggers can't be renamed, targeted by `MERGE INTO`, or have columns dropped or retyped. This changes how dbt rebuilds upstream models:
+  - Every rebuild of an upstream (a `table` model, or a `--full-refresh` of an `incremental` model or a seed) reloads the existing table in place: dbt adds any new columns, then `DELETE`s and `INSERT`s the rows in one transaction. The triggers stay and fire, so the views stay current.
+  - That needs every existing column to keep its type, default and nullability, and the constraints to stay the same; new columns and a new column order are fine. Otherwise, or when the upstream is a DuckLake table with `partitioned_by` / `sorted_by` set, dbt swaps in the new table, drops the triggers of the dependent views and warns. Those views keep their rows but stop updating until you rebuild them. A full `dbt run` does that, since they're downstream.
+  - `on_schema_change: sync_all_columns` that would drop or retype a column detaches the dependent views the same way. Adding columns keeps them attached.
   - The `merge` incremental strategy fails with an error naming the dependent views. Use `delete+insert`.
-  - Dropping or replacing an upstream outside dbt (`DROP TABLE`, `CREATE OR REPLACE TABLE`, `dbt seed --full-refresh`) silently drops its triggers.
+  - Dropping or replacing an upstream outside dbt (`DROP TABLE`, `CREATE OR REPLACE TABLE`) silently drops its triggers.

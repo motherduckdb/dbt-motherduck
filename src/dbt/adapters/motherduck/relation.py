@@ -40,7 +40,12 @@ class MotherDuckRelation(BaseRelation):
             if config.get("materialized") == "materialized_view":
                 misplaced += [
                     key
-                    for key in ("refresh", "refresh_key", "refresh_strategy")
+                    for key in (
+                        "refresh",
+                        "refresh_key",
+                        "refresh_key_upstreams",
+                        "refresh_strategy",
+                    )
                     if key in config
                 ]
             if misplaced:

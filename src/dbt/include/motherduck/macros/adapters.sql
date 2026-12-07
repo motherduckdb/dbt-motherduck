@@ -326,6 +326,39 @@ def materialize(df, con):
   {{ return(adapter.load_seed(this, agate_table, model['config'].get('quote_columns'))) }}
 {% endmacro %}
 
+{#-- A full-refresh seed drops and recreates its table, which would silently drop the
+     triggers of materialized views that read it. When there are such triggers, build the
+     new (empty) table beside it and let motherduck__mv_prepare_replace reload the existing
+     table in place: it keeps the table and its triggers, and the rows loaded next fire
+     them. --#}
+{% macro motherduck__reset_csv_table(model, full_refresh, old_relation, agate_table) %}
+  {% if not full_refresh or not old_relation.is_table or not adapter.supports_triggers()
+        or not motherduck__get_mv_triggers_on(old_relation) %}
+    {{ return(default__reset_csv_table(model, full_refresh, old_relation, agate_table)) }}
+  {% endif %}
+
+  {% set intermediate_relation = make_intermediate_relation(old_relation) %}
+  {% do adapter.drop_relation(intermediate_relation) %}
+  {%- set column_override = model['config'].get('column_types', {}) -%}
+  {%- set quote_seed_column = model['config'].get('quote_columns', None) -%}
+  {% call statement('seed_columns') -%}
+    create table {{ intermediate_relation.render() }} (
+      {%- for col_name in agate_table.column_names -%}
+        {%- set inferred_type = adapter.convert_type(agate_table, loop.index0) -%}
+        {{ adapter.quote_seed_column(col_name | string, quote_seed_column) }} {{ column_override.get(col_name, inferred_type) }}
+        {%- if not loop.last -%}, {%- endif -%}
+      {%- endfor -%}
+    )
+  {%- endcall %}
+  {% set reloaded_in_place = motherduck__mv_prepare_replace(old_relation, intermediate_relation) %}
+  {% do adapter.drop_relation(intermediate_relation) %}
+  {% if reloaded_in_place %}
+    {{ return("delete from " ~ old_relation.render()) }}
+  {% endif %}
+  {#-- The columns were incompatible, and the views were detached --#}
+  {{ return(default__reset_csv_table(model, full_refresh, old_relation, agate_table)) }}
+{% endmacro %}
+
 {% macro motherduck__current_timestamp() -%}
   now()
 {%- endmacro %}
