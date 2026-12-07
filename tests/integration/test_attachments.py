@@ -1,12 +1,14 @@
 import json
+from contextlib import contextmanager
 from pathlib import Path
 from shutil import copyfile
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from dbt.adapters.contracts.connection import ConnectionState
 from dbt.adapters.exceptions import FailedToConnectError
-from dbt.tests.util import get_connection, run_dbt
+from dbt.tests.util import get_connection, run_dbt, run_dbt_and_capture
 from dbt_common.exceptions import DbtDatabaseError
 from psycopg import sql
 
@@ -301,3 +303,147 @@ select id: id + 1 from {{ ref('upstream') }}
                 )
             }
             assert state_database in attached
+
+
+class UnattachedShares:
+    """Two shares that are not attached to the workspace, read through their URLs.
+
+    `shadowing` has the name of a workspace database, so reading it by name alone
+    would return that database's rows. Nothing in the workspace has the name of
+    `unattached`, so an attach that reached the workspace would add it there.
+    """
+
+    @pytest.fixture(scope="class")
+    def create_share(self, temporary_database, admin_connection):
+        @contextmanager
+        def create(name, row_id):
+            # name=None names the share after its own database, plus a suffix.
+            with temporary_database() as database:
+                name = name or database + "_share"
+                admin_connection.execute(
+                    sql.SQL("create table {}.main.inputs as select id: {}").format(
+                        sql.Identifier(database), sql.Literal(row_id)
+                    )
+                )
+                url = admin_connection.execute(
+                    sql.SQL(
+                        "create share {} from {} (access restricted, visibility hidden)"
+                    ).format(sql.Identifier(name), sql.Identifier(database))
+                ).fetchone()[0]
+                try:
+                    yield SimpleNamespace(name=name, url=url)
+                finally:
+                    admin_connection.execute(
+                        sql.SQL("drop share {}").format(sql.Identifier(name))
+                    )
+
+        return create
+
+    @pytest.fixture(scope="class")
+    def shadowing(self, create_share, temporary_database, admin_connection):
+        with temporary_database() as workspace_database:
+            admin_connection.execute(
+                sql.SQL("create table {}.main.inputs as select id: 100").format(
+                    sql.Identifier(workspace_database)
+                )
+            )
+            with create_share(workspace_database, 1) as share:
+                yield share
+
+    @pytest.fixture(scope="class")
+    def unattached(self, create_share):
+        with create_share(None, 2) as share:
+            yield share
+
+    @pytest.fixture(scope="class")
+    def dbt_profile_target(self, dbt_profile_target, shadowing, unattached):
+        return {
+            **dbt_profile_target,
+            "attach_databases": [shadowing.url, unattached.url],
+        }
+
+    @pytest.fixture(scope="class")
+    def project_config_update(self, shadowing, unattached):
+        return {"vars": {"shadowing": shadowing.name, "unattached": unattached.name}}
+
+    sources = """
+version: 2
+sources:
+  - name: shadowing
+    database: "{{ var('shadowing') }}"
+    schema: main
+    tables:
+      - name: inputs
+  - name: unattached
+    database: "{{ var('unattached') }}"
+    schema: main
+    tables:
+      - name: inputs
+"""
+
+    @staticmethod
+    def assert_rows(project, model, expected):
+        rows = project.run_sql(
+            f"select id from {{database}}.{{schema}}.{model} order by id", fetch="all"
+        )
+        assert [row[0] for row in rows] == expected
+
+    @staticmethod
+    def assert_workspace_unchanged(admin_connection, unattached):
+        # Single attach mode attaches to the session only. In workspace mode the
+        # share would now be attached to the workspace under its share name.
+        assert admin_connection.execute(
+            "select count(*) from md_all_databases() where alias = %s",
+            (unattached.name,),
+        ).fetchone() == (0,)
+
+
+class TestUnattachedShareSources(UnattachedShares):
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {
+            "sources.yml": self.sources,
+            "as_table.sql": "{{ config(materialized='table') }}\n"
+            "select * from {{ source('shadowing', 'inputs') }}",
+            "as_view.sql": "{{ config(materialized='view') }}\n"
+            "select * from {{ source('shadowing', 'inputs') }}",
+            "from_unattached.sql": "{{ config(materialized='table') }}\n"
+            "select * from {{ source('unattached', 'inputs') }}",
+        }
+
+    def test_shares_are_read_by_url_under_their_share_names(
+        self, project, shadowing, unattached, admin_connection
+    ):
+        results, output = run_dbt_and_capture(["build", "--threads", "2"])
+        assert len(results) == 3
+        # The share wins over the workspace database of the same name.
+        self.assert_rows(project, "as_table", [1])
+        self.assert_rows(project, "as_view", [1])
+        self.assert_rows(project, "from_unattached", [2])
+        assert f"The share '{shadowing.name}' from attach_databases" in output
+        # The URL of a share that is not restricted is all it takes to attach it.
+        for share in (shadowing, unattached):
+            assert share.url.rsplit("/", 1)[1] not in output
+        with get_connection(project.adapter) as connection:
+            assert connection.handle.execute(
+                "select path from duckdb_databases() where database_name = %s",
+                (shadowing.name,),
+            ).fetchone() == (shadowing.url.removeprefix("md:"),)
+        run_dbt(["docs", "generate"])
+        self.assert_workspace_unchanged(admin_connection, unattached)
+
+
+class TestUnattachedShareByName(UnattachedShares):
+    @pytest.fixture(scope="class")
+    def share(self, unattached):
+        return unattached.name
+
+    def test_share_name_alone_points_at_the_share_url(self, connection_adapter, share):
+        adapter = connection_adapter
+        adapter.config.credentials.attach_databases.append(share)
+        with (
+            adapter.connection_named("share_by_name"),
+            pytest.raises(FailedToConnectError) as error,
+        ):
+            _ = adapter.connections.get_thread_connection().handle
+        assert f"md:_share/{share}/<share id>" in str(error.value)

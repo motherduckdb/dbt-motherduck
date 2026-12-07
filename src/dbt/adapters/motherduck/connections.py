@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from threading import Event
 from time import perf_counter
 from traceback import format_exc
+from typing import NamedTuple
 
 import psycopg
 import sqlparse
@@ -32,6 +33,7 @@ from dbt.adapters.motherduck.browser_auth import (
     BrowserAuthError,
     redact,
 )
+from dbt.adapters.motherduck.credentials import parse_share_url, redact_share_ids
 
 # libpq drops the server's SQLSTATE for errors raised while connecting, so a
 # rejected token can only be recognized by the MotherDuck PG endpoint's messages.
@@ -63,6 +65,8 @@ class MotherDuckConnectionManager(SQLConnectionManager):
         # this callback is set by the MotherDuckAdapter (which owns the connection) and
         # returns which databases are needed to run the dbt project.
         self.databases_needed_callback = self._uninitialized_databases_needed
+        # Shares already checked against workspace database names, to warn once per run instead of per thread.
+        self._shares_tested_for_shadowing = set()
         # Shared by all threads so `authenticator: externalbrowser` logs in once per run.
         self.browser_authenticator = BrowserAuthenticator(
             canceled=self.invocation_canceled
@@ -101,7 +105,7 @@ class MotherDuckConnectionManager(SQLConnectionManager):
                             pg_sql.Identifier(setting_name), pg_sql.Literal(str(value))
                         )
                     )
-        except (psycopg.Error, BrowserAuthError) as exc:
+        except (psycopg.Error, BrowserAuthError, AttachError) as exc:
             if handle is not None:
                 handle.close()
             connection.handle = None
@@ -400,7 +404,7 @@ class MotherDuckConnectionManager(SQLConnectionManager):
 
     @staticmethod
     def _redact(message, credentials):
-        return redact(message, credentials.token)
+        return redact_share_ids(redact(message, credentials.token))
 
     @staticmethod
     def _uninitialized_databases_needed():
@@ -449,26 +453,115 @@ class MotherDuckConnectionManager(SQLConnectionManager):
             self.browser_authenticator.invalidate(token)
             return connect(self.browser_authenticator.get_token(client_id))
 
-    @staticmethod
-    def _attach_databases(handle, databases):
-        requested_databases = {name.casefold(): name for name in databases}
-        if not requested_databases:
+    def _attach_databases(self, handle, databases):
+        # Keyed by casefolded name, because database names are case-insensitive.
+        targets = {
+            entry.name.casefold(): entry for entry in map(AttachTarget.parse, databases)
+        }
+        if not targets:
             return
+        logger = AdapterLogger("MotherDuck")
         with handle.cursor() as cursor:
             attached_databases = cursor.execute(
                 "select alias from md_attached_databases()"
             ).fetchall()
             attached_database_names = {row[0].casefold() for row in attached_databases}
-            pending_databases = requested_databases.keys() - attached_database_names
-            if not pending_databases:
-                return
-            for key in sorted(pending_databases):
-                # Let ATTACH resolve databases and shares and validate access.
-                cursor.execute(
-                    pg_sql.SQL("attach {}").format(
-                        pg_sql.Literal(f"md:{requested_databases[key]}")
+            for key in sorted(targets):
+                name, target, is_share = targets[key]
+                if is_share:
+                    try:
+                        cursor.execute(
+                            pg_sql.SQL("attach if not exists {}").format(
+                                pg_sql.Literal(f"md:{target}")
+                            )
+                        )
+                    except psycopg.Error as exc:
+                        raise AttachError(
+                            f"Could not attach the share {name!r} from attach_databases: "
+                            f"{exc}. Check its share URL and that this profile's user "
+                            "has access to the share."
+                        ) from None
+                    logger.debug(
+                        f"Attached the share {name!r} from attach_databases by its URL"
                     )
+                elif key not in attached_database_names:
+                    # Let ATTACH resolve databases and workspace shares and validate access.
+                    try:
+                        cursor.execute(
+                            pg_sql.SQL("attach {}").format(
+                                pg_sql.Literal(f"md:{target}")
+                            )
+                        )
+                    except psycopg.Error as exc:
+                        if "no database/share named" not in str(exc):
+                            raise
+                        raise AttachError(
+                            f"{exc}. dbt needs {name!r} because the project or the "
+                            "profile's attach_databases references it. If it is a share "
+                            "that is not attached to your workspace, add its share URL "
+                            f"(md:_share/{name}/<share id>) to attach_databases."
+                        ) from None
+                    logger.debug(f"Attached database {name!r}")
+            shares = {key: entry for key, entry in targets.items() if entry.is_share}
+            if shares:
+                self._check_attached_shares(cursor, shares)
+                self._warn_shadowed_databases(cursor, shares)
+
+    @staticmethod
+    def _check_attached_shares(cursor, shares):
+        # A share must end up attached under its share name, because that is the
+        # name sources use. Fail here instead of on a later catalog error.
+        paths = {
+            row[0].casefold(): row[1]
+            for row in cursor.execute(
+                "select database_name, path from duckdb_databases()"
+            ).fetchall()
+        }
+        for key, (name, target, _) in shares.items():
+            if key not in paths:
+                raise AttachError(
+                    f"The share {name!r} from attach_databases was attached, but no "
+                    f"database named {name!r} exists in the session. Sources that use "
+                    f"{name!r} as their database would not resolve."
                 )
+            if (paths[key] or "").casefold() != target.casefold():
+                raise AttachError(
+                    f"The share {name!r} from attach_databases must be attached as "
+                    f"database {name!r}, but that name is already attached to "
+                    f"{paths[key]!r} in this session."
+                )
+
+    def _warn_shadowed_databases(self, cursor, shares):
+        # A workspace database with the name of a declared share is not what this
+        # run reads. A share counts as tested only once the query worked. There is no
+        # lock: connections that open together can each warn, which is harmless.
+        pending = shares.keys() - self._shares_tested_for_shadowing
+        if not pending:
+            return
+        try:
+            rows = cursor.execute(
+                "select alias, fully_qualified_name from md_all_databases()"
+            ).fetchall()
+        except psycopg.Error as exc:
+            AdapterLogger("MotherDuck").debug(
+                "Could not check whether attached shares shadow workspace "
+                f"databases: {redact_share_ids(str(exc))}"
+            )
+            return
+        self._shares_tested_for_shadowing.update(pending)
+        for alias, fully_qualified_name in rows:
+            key = (alias or "").casefold()
+            if key not in pending:
+                continue
+            name, target, _ = shares[key]
+            if (fully_qualified_name or "").casefold() == f"md:{target}".casefold():
+                continue
+            AdapterLogger("MotherDuck").warning(
+                f"The share {name!r} from attach_databases is attached as database "
+                f"{name!r} for this dbt run. Your workspace also has a database named "
+                f"{alias!r} ({redact_share_ids(fully_qualified_name or '')}): this run "
+                "reads the share, not that database."
+            )
 
     def _add_pipeline_queries(self, connection, statements, abridge_sql_log):
         cursors = []
@@ -530,6 +623,28 @@ class MotherDuckConnectionManager(SQLConnectionManager):
                 tokens[index] = (token, "")
             break
         return "".join(value for _, value in tokens)
+
+
+class AttachError(Exception):
+    """A database or share could not be attached to a new session."""
+
+
+class AttachTarget(NamedTuple):
+    """One database a session needs."""
+
+    # Database name in the session. For a share, its share name.
+    name: str
+    # What follows `md:` in the ATTACH statement: the name, or a `_share/...` path.
+    target: str
+    # Declared as a share URL in the profile's attach_databases.
+    is_share: bool
+
+    @classmethod
+    def parse(cls, target):
+        share = parse_share_url(target)
+        if share is None:
+            return cls(target, target, False)
+        return cls(*share, True)
 
 
 def is_auth_failure(exc):

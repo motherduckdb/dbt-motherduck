@@ -37,7 +37,7 @@ Choose the endpoint for your MotherDuck organization's [region](https://motherdu
 | `connect_timeout` | `240` | Connection timeout in seconds. |
 | `session_name` | None | Metadata passed to MotherDuck to tag workloads. It's visible on query history. |
 | `sslrootcert` | `certifi` | `certifi`, `system`, or a CA bundle path. |
-| `attach_databases` | `[]` | Extra databases to attach to every session. |
+| `attach_databases` | `[]` | Extra databases to attach to every session, and the URLs of [shares that are not attached to your workspace](#shares-that-are-not-attached-to-your-workspace). |
 | `settings` | `{}` | DuckDB settings applied to every new session, and replayed inside [Python model Flights](python-models.md). |
 | `flights` | None | Python model runtime. See [Python models](python-models.md#profile). |
 
@@ -91,6 +91,17 @@ attach_databases:
   - extra_db_1
   - extra_db_2
 ```
+
+### Shares that are not attached to your workspace
+
+A share that is attached to your workspace works like any other database, but it's also possible to attach shares that are not part of your workspace by listing them under `attach_databases`.
+
+```yaml
+attach_databases:
+  - md:_share/example_database/2c8e867d-d04e-4ee3-9b5d-48dba15c691f # available in dbt as example_database
+```
+
+If dbt creates views in your target databases that reference data from shares, other users of your target database need to attach the share with the share original name, i.e. not aliased.
 
 ## Settings
 
