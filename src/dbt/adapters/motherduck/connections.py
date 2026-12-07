@@ -17,7 +17,7 @@ from dbt.adapters.events.types import (
 )
 from dbt.adapters.exceptions import FailedToConnectError
 from dbt.adapters.sql import SQLConnectionManager
-from dbt_common.clients.agate_helper import empty_table
+from dbt_common.clients.agate_helper import empty_table, table_from_data_flat
 from dbt_common.events.contextvars import get_node_info
 from dbt_common.events.functions import fire_event
 from dbt_common.exceptions import DbtDatabaseError, DbtInternalError, DbtRuntimeError
@@ -399,6 +399,20 @@ class MotherDuckConnectionManager(SQLConnectionManager):
             code=status.split()[0],
             rows_affected=cursor.pgresult.command_tuples,
         )
+
+    @classmethod
+    def get_result_from_cursor(cls, cursor, limit):
+        # With return_pg_command_tags=on, DML and CTAS send only the command tag, no
+        # result set. Rebuild DuckDB's one-row Count result from the tag, as
+        # dbt-duckdb and dbt-motherduck 0.1.0 returned it to run_query and
+        # statement blocks.
+        if cursor.description is None:
+            rows_affected = cursor.pgresult.command_tuples
+            if rows_affected is not None:
+                column_names = ["Count"]
+                data = cls.process_results(column_names, [(rows_affected,)])
+                return table_from_data_flat(data, column_names)
+        return super().get_result_from_cursor(cursor, limit)
 
     @classmethod
     def _rollback_handle(cls, connection):

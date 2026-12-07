@@ -172,6 +172,73 @@ def test_response_metadata_and_fetch_limit(connection_adapter):
                 connection_adapter.execute("DROP TABLE main.response_probe")
 
 
+def test_fetched_dml_returns_count(connection_adapter):
+    # run_query on DML returns DuckDB's one-row Count result, as in dbt-duckdb,
+    # even though the endpoint only sends a command tag.
+    def fetch(sql, **kwargs):
+        response, table = connection_adapter.execute(sql, fetch=True, **kwargs)
+        rows = [tuple(row) for row in table.rows]
+        return response, table.column_names, rows
+
+    with connection_adapter.connection_named("fetched_dml"):
+        connection_adapter.execute("CREATE TABLE main.fetched_dml (id INTEGER)")
+        try:
+            response, columns, rows = fetch(
+                "INSERT INTO main.fetched_dml VALUES (1), (2), (3)"
+            )
+            assert (response._message, columns, rows) == (
+                "INSERT 0 3",
+                ("Count",),
+                [(3,)],
+            )
+            response, columns, rows = fetch(
+                "UPDATE main.fetched_dml SET id = id + 10 WHERE id < 3"
+            )
+            assert (response._message, columns, rows) == (
+                "UPDATE 2",
+                ("Count",),
+                [(2,)],
+            )
+            assert response.rows_affected == 2
+            response, columns, rows = fetch(
+                "DELETE FROM main.fetched_dml WHERE id > 100"
+            )
+            assert (response._message, columns, rows) == (
+                "DELETE 0",
+                ("Count",),
+                [(0,)],
+            )
+            response, columns, rows = fetch(
+                "MERGE INTO main.fetched_dml AS target "
+                "USING (VALUES (3), (4)) AS source(id) "
+                "ON target.id = source.id "
+                "WHEN MATCHED THEN UPDATE SET id = source.id + 10 "
+                "WHEN NOT MATCHED THEN INSERT VALUES (source.id)"
+            )
+            assert (response.code, columns, rows) == ("MERGE", ("Count",), [(2,)])
+            assert response.rows_affected == 2
+            _, columns, rows = fetch(
+                "CREATE TABLE main.fetched_ctas AS SELECT * FROM main.fetched_dml"
+            )
+            assert (columns, rows) == (("Count",), [(4,)])
+            # The last statement of a pipeline decides the result.
+            _, columns, rows = fetch(
+                "SELECT 1; DELETE FROM main.fetched_dml WHERE id > 10",
+                auto_begin=True,
+            )
+            assert (columns, rows) == (("Count",), [(3,)])
+            connection_adapter.commit_if_has_connection()
+            _, columns, rows = fetch("SELECT id FROM main.fetched_dml ORDER BY id")
+            assert (columns, rows) == (("id",), [(4,)])
+            _, columns, rows = fetch("DROP TABLE main.fetched_ctas")
+            assert (columns, rows) == ((), [])
+        finally:
+            with connection_adapter.connection_named("fetched_dml_cleanup"):
+                connection_adapter.connections.rollback_if_open()
+                connection_adapter.execute("DROP TABLE IF EXISTS main.fetched_ctas")
+                connection_adapter.execute("DROP TABLE main.fetched_dml")
+
+
 def test_bound_types_and_result_conversion(connection_adapter):
     values = (
         None,
