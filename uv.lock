@@ -398,7 +398,7 @@ requires-dist = [
 lint = [{ name = "ruff", specifier = ">=0.16.10,<1" }]
 test = [
     { name = "dbt-tests-adapter", specifier = ">=1.20,<1.21" },
-    { name = "pytest", specifier = ">=8,<10" },
+    { name = "pytest", specifier = ">=9,<10" },
     { name = "pytest-xdist", specifier = ">=3.8,<4" },
 ]
 
