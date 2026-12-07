@@ -4,7 +4,8 @@ The base model test uses tables rather than views: DuckLake views are not what
 this checks, and the upstream SQL is a view by default. Empty and sample mode
 fixtures use a non-UTC timestamp literal the endpoint rejects. Spark-only
 helpers such as session.createDataFrame are not part of the Flight runtime.
-Accounts without Flights skip these tests.
+These tests fail on accounts without Flights: deselect them with
+`-m "not flights"`.
 """
 
 import pytest
@@ -19,13 +20,7 @@ from dbt.tests.adapter.python_model.test_python_model import (
 )
 from dbt.tests.util import run_dbt
 
-
-@pytest.fixture(scope="class", autouse=True)
-def _require_flights(project):
-    try:
-        project.run_sql('select 1 from MD_LIST_FLIGHTS("limit" := 1)', fetch="all")
-    except Exception as err:
-        pytest.skip(f"MotherDuck Flights are not available on this account: {err}")
+pytestmark = pytest.mark.flights
 
 
 class TestPythonModel(BasePythonModelTests):

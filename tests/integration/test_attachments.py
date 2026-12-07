@@ -433,6 +433,7 @@ class TestUnattachedShareSources(UnattachedShares):
         self.assert_workspace_unchanged(admin_connection, unattached)
 
 
+@pytest.mark.flights
 class TestUnattachedSharesFromPythonModel(UnattachedShares):
     """A Flight is a session of its own, and attaches what the workers attach."""
 
