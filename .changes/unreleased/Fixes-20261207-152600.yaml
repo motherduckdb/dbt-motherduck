@@ -1,0 +1,5 @@
+kind: Fixes
+body: 'Fix a 0.2.0 regression where `run_query` and statement blocks with `fetch_result=True` returned an empty table for INSERT, UPDATE, DELETE, MERGE and CREATE TABLE AS. They again return a one-row `Count` column with the number of affected rows, as in 0.1.0 and dbt-duckdb'
+time: 2026-12-07T15:26:00+01:00
+custom:
+  Issue: 25
