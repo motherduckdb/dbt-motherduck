@@ -46,7 +46,8 @@ jobs:
               - 'tests/**'
               - 'pyproject.toml'
               - 'uv.lock'
-              - '.github/workflows/ci.yml'
+              - '.github/dependabot.yml'
+              - '.github/workflows/**'
 
   changelog:
     needs: changes
