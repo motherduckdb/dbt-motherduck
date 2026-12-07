@@ -386,7 +386,7 @@ test = [
 
 [package.metadata]
 requires-dist = [
-    { name = "certifi" },
+    { name = "certifi", specifier = ">=2026.1.4" },
     { name = "dbt-adapters", specifier = ">=1.24.5,<2" },
     { name = "dbt-common", specifier = ">=1.37.5,<2" },
     { name = "dbt-core", specifier = ">=1.12.5,<1.13" },
