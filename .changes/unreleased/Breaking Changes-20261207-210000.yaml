@@ -1,0 +1,3 @@
+kind: Breaking Changes
+body: 'Python models now connect to the profile database in single attach mode, like SQL models. A Flight sees the databases dbt discovers and the profile''s `attach_databases` instead of the whole workspace, and its current database is the profile database'
+time: 2026-12-07T21:00:00+01:00

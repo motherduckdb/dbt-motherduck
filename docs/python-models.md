@@ -11,7 +11,7 @@ An ephemeral model is not run by dbt. dbt pastes its compiled code into the down
 ## How a model runs
 
 1. dbt compiles the model and appends `dbt.ref`, `dbt.source`, `dbt.config`, `dbt.this`, and `dbt.is_incremental`.
-2. The adapter adds `materialize()` and a `main()` that connects with `duckdb.connect("md:")` inside the Flight.
+2. The adapter adds `materialize()` and a `main()` that connects to the profile's `database` inside the Flight, in [single attach mode](connection.md#single-attach-mode-and-database-discovery) like every other dbt session.
 3. The worker creates or reuses a Flight and polls the run. Reusing a Flight whose source, requirements, token, timeout, and instance size are unchanged does not mint a new version. The Flight runs outside the worker's transaction.
 4. The Flight writes an intermediate or staging table and commits when `main()` finishes. Inside-transaction pre-hooks, the rename or merge, indexes, and post-hooks then share one worker transaction, so a hook failure does not publish the final table.
 5. Cancelling dbt, or exceeding `flights.timeout_sec`, cancels the Flight run and waits until it has stopped. A run left writing would recreate a temp table that dbt had already dropped.
@@ -78,11 +78,17 @@ dev:
 
 `access_token_name` is the label of a token stored in MotherDuck, not the token value. The Flight runtime injects that token as `MOTHERDUCK_TOKEN`. The dbt profile token is only used for the Postgres session that creates and polls the Flight, and it is not written into the Flight source.
 
-The Flight token must be allowed to read every relation the model refs or sources, and to write the database the model materializes. A fresh `md:` connection does not attach those databases, so the Flight runs `ATTACH IF NOT EXISTS` for every database dbt discovered before it reads a `ref` or `source`.
+The Flight token must be allowed to read every relation the model refs or sources, and to write the database the model materializes. The Flight's session starts with only the profile's `database` attached, so the Flight runs `ATTACH IF NOT EXISTS` for every other database dbt discovered, and for the profile's [`attach_databases`](connection.md#single-attach-mode-and-database-discovery), before it reads a `ref` or `source`.
+
+Single attach mode also decides what model code can see:
+
+- A database that the model names directly, instead of through `dbt.ref` or `dbt.source`, must be listed in the profile's `attach_databases`. The rest of your workspace is not attached.
+- Unqualified names resolve in the profile's `database`.
 
 ## Security
 
 - Model source is stored on the Flight in your MotherDuck account. Anyone who can read that Flight can read the model.
+- A share URL listed in the profile's `attach_databases` is written into the Flight source, because the Flight needs it to attach the share. dbt hides the share id everywhere else.
 - Do not put secrets in the model, in `packages`, or in profile `settings`. Token-like settings are stripped; other values are embedded as `SET` statements.
 - Packages are installed from the Flight's requirements before `main()` runs. The model cannot install more packages, and it cannot see files on the machine running dbt.
 - `module_paths` and dbt-duckdb plugins are not available. There is no local DuckDB connection.
