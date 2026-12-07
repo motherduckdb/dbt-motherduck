@@ -89,7 +89,7 @@ select
                 """e ENUM('a''"(,)'), nested STRUCT("c,d" DECIMAL(10,2)))""",
             ),
             ("items", "STRUCT(a INTEGER)[]"),
-            ("pair", "STRUCT(INTEGER, VARCHAR)"),
+            ("pair", "TUPLE(INTEGER, VARCHAR)"),
         ]
 
 
