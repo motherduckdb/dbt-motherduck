@@ -1,0 +1,5 @@
+kind: Dependencies
+body: Require certifi 2026.1.4 or newer, which provides the default sslrootcert CA bundle
+time: 2026-12-07T12:00:00+01:00
+custom:
+  Issue: 34
