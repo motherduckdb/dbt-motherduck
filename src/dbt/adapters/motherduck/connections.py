@@ -52,13 +52,6 @@ AUTH_FAILURE_MESSAGES = (
 CONNECTION_OPTIONS = "-c attach_mode=single -c return_pg_command_tags=on"
 
 
-def is_auth_failure(exc):
-    return isinstance(exc, psycopg.OperationalError) and (
-        exc.sqlstate == "28P01"
-        or any(message in str(exc) for message in AUTH_FAILURE_MESSAGES)
-    )
-
-
 class MotherDuckConnectionManager(SQLConnectionManager):
     TYPE = "motherduck"
 
@@ -120,49 +113,6 @@ class MotherDuckConnectionManager(SQLConnectionManager):
                 )
             raise FailedToConnectError(self._redact(message, credentials)) from None
         return connection
-
-    def _connect(self, credentials):
-        options = CONNECTION_OPTIONS
-        if credentials.session_name is not None:
-            # postgres and the pg_endpoint rejects white-spaces or backslashes,
-            # but duckdb clients accept them. the pg_endpoint correctly de-escapes them
-            # so the session_name looks clean once it reaches the Ducklings
-            session_name = re.sub(r"([\s\\])", r"\\\1", credentials.session_name)
-            options += f" -c session_name={session_name}"
-
-        def connect(password):
-            return psycopg.connect(
-                host=credentials.host,
-                port=credentials.port,
-                user="postgres",
-                password=password,
-                dbname=credentials.database,
-                sslmode="verify-full",
-                sslrootcert=credentials.resolved_sslrootcert,
-                connect_timeout=credentials.connect_timeout,
-                application_name=f"dbt-motherduck/{version}",
-                options=options,
-                # dbt's connection manager owns explicit BEGIN/COMMIT boundaries.
-                autocommit=True,
-            )
-
-        if credentials.authenticator != "externalbrowser":
-            return connect(credentials.token)
-        client_id = credentials.oauth_client_id or OAUTH_CLIENT_ID
-        token = self.browser_authenticator.get_token(client_id)
-        try:
-            return connect(token)
-        except psycopg.OperationalError as exc:
-            if not is_auth_failure(exc):
-                raise
-            # The saved login was revoked, expired early, or is not a valid token:
-            # log in again once.
-            self.browser_authenticator.invalidate(token)
-            return connect(self.browser_authenticator.get_token(client_id))
-
-    @staticmethod
-    def _redact(message, credentials):
-        return redact(message, credentials.token)
 
     def release(self):
         # default .release() just .close()s the connections,
@@ -414,21 +364,6 @@ class MotherDuckConnectionManager(SQLConnectionManager):
                 return table_from_data_flat(data, column_names)
         return super().get_result_from_cursor(cursor, limit)
 
-    @classmethod
-    def _rollback_handle(cls, connection):
-        try:
-            connection.handle.rollback()
-        except Exception:
-            # redact token, the traceback can include the original query error
-            # as well as the rollback error with the profile credentials.
-            fire_event(
-                RollbackFailed(
-                    conn_name=cast_to_str(connection.name),
-                    exc_info=cls._redact(format_exc(), connection.credentials),
-                    node_info=get_node_info(),
-                )
-            )
-
     @contextmanager
     def exception_handler(self, sql):
         try:
@@ -447,6 +382,72 @@ class MotherDuckConnectionManager(SQLConnectionManager):
                 handle.close()
                 connection.state = ConnectionState.CLOSED
             raise DbtDatabaseError(message) from None
+
+    @classmethod
+    def _rollback_handle(cls, connection):
+        try:
+            connection.handle.rollback()
+        except Exception:
+            # redact token, the traceback can include the original query error
+            # as well as the rollback error with the profile credentials.
+            fire_event(
+                RollbackFailed(
+                    conn_name=cast_to_str(connection.name),
+                    exc_info=cls._redact(format_exc(), connection.credentials),
+                    node_info=get_node_info(),
+                )
+            )
+
+    @staticmethod
+    def _redact(message, credentials):
+        return redact(message, credentials.token)
+
+    @staticmethod
+    def _uninitialized_databases_needed():
+        raise DbtInternalError(
+            "The adapter must initialize databases_needed_callback before opening a connection. "
+            "This code should never be reached. If you encounter this error, "
+            "contact MotherDuck support at support@motherduck.com."
+        )
+
+    def _connect(self, credentials):
+        options = CONNECTION_OPTIONS
+        if credentials.session_name is not None:
+            # postgres and the pg_endpoint rejects white-spaces or backslashes,
+            # but duckdb clients accept them. the pg_endpoint correctly de-escapes them
+            # so the session_name looks clean once it reaches the Ducklings
+            session_name = re.sub(r"([\s\\])", r"\\\1", credentials.session_name)
+            options += f" -c session_name={session_name}"
+
+        def connect(password):
+            return psycopg.connect(
+                host=credentials.host,
+                port=credentials.port,
+                user="postgres",
+                password=password,
+                dbname=credentials.database,
+                sslmode="verify-full",
+                sslrootcert=credentials.resolved_sslrootcert,
+                connect_timeout=credentials.connect_timeout,
+                application_name=f"dbt-motherduck/{version}",
+                options=options,
+                # dbt's connection manager owns explicit BEGIN/COMMIT boundaries.
+                autocommit=True,
+            )
+
+        if credentials.authenticator != "externalbrowser":
+            return connect(credentials.token)
+        client_id = credentials.oauth_client_id or OAUTH_CLIENT_ID
+        token = self.browser_authenticator.get_token(client_id)
+        try:
+            return connect(token)
+        except psycopg.OperationalError as exc:
+            if not is_auth_failure(exc):
+                raise
+            # The saved login was revoked, expired early, or is not a valid token:
+            # log in again once.
+            self.browser_authenticator.invalidate(token)
+            return connect(self.browser_authenticator.get_token(client_id))
 
     @staticmethod
     def _attach_databases(handle, databases):
@@ -468,14 +469,6 @@ class MotherDuckConnectionManager(SQLConnectionManager):
                         pg_sql.Literal(f"md:{requested_databases[key]}")
                     )
                 )
-
-    @staticmethod
-    def _uninitialized_databases_needed():
-        raise DbtInternalError(
-            "The adapter must initialize databases_needed_callback before opening a connection. "
-            "This code should never be reached. If you encounter this error, "
-            "contact MotherDuck support at support@motherduck.com."
-        )
 
     def _add_pipeline_queries(self, connection, statements, abridge_sql_log):
         cursors = []
@@ -537,3 +530,10 @@ class MotherDuckConnectionManager(SQLConnectionManager):
                 tokens[index] = (token, "")
             break
         return "".join(value for _, value in tokens)
+
+
+def is_auth_failure(exc):
+    return isinstance(exc, psycopg.OperationalError) and (
+        exc.sqlstate == "28P01"
+        or any(message in str(exc) for message in AUTH_FAILURE_MESSAGES)
+    )
