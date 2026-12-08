@@ -99,7 +99,7 @@ jobs:
           [[ -d ".changes/$BASE" ]] && echo "staged=true" >> "$GITHUB_OUTPUT" || echo "staged=false" >> "$GITHUB_OUTPUT"
       - name: Batch prerelease changelog entries
         if: steps.version.outputs.is-prerelease == 'true'
-        uses: miniscruff/changie-action@6dcc2533cac0495148ed4046c438487e4dceaa23 # v2.0.0
+        uses: miniscruff/changie-action@3223cb29b92a0972dedc864ace3da01e04780ae4 # v3.0.1
         with:
           version: v1.26.0
           args: >-
@@ -110,7 +110,7 @@ jobs:
         if: >-
           steps.version.outputs.is-prerelease == 'false'
           && steps.changes.outputs.staged == 'true'
-        uses: miniscruff/changie-action@6dcc2533cac0495148ed4046c438487e4dceaa23 # v2.0.0
+        uses: miniscruff/changie-action@3223cb29b92a0972dedc864ace3da01e04780ae4 # v3.0.1
         with:
           version: v1.26.0
           args: >-
@@ -121,12 +121,12 @@ jobs:
         if: >-
           steps.version.outputs.is-prerelease == 'false'
           && steps.changes.outputs.staged == 'false'
-        uses: miniscruff/changie-action@6dcc2533cac0495148ed4046c438487e4dceaa23 # v2.0.0
+        uses: miniscruff/changie-action@3223cb29b92a0972dedc864ace3da01e04780ae4 # v3.0.1
         with:
           version: v1.26.0
           args: batch ${{ steps.version.outputs.base }}
       - name: Merge changelog
-        uses: miniscruff/changie-action@6dcc2533cac0495148ed4046c438487e4dceaa23 # v2.0.0
+        uses: miniscruff/changie-action@3223cb29b92a0972dedc864ace3da01e04780ae4 # v3.0.1
         with:
           version: v1.26.0
           args: merge
