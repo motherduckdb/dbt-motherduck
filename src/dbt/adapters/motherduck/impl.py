@@ -111,6 +111,7 @@ class MotherDuckAdapter(SQLAdapter):
         return staging
 
     def post_model_hook(self, config, context):
+        # Runs on the model's own thread, after its materialization.
         if context is not None and not self.connections.invocation_canceled.is_set():  # pyright: ignore[reportAttributeAccessIssue]
             try:
                 # A Jinja failure can leave the model transaction open.

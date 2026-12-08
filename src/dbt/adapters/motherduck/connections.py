@@ -71,6 +71,7 @@ class MotherDuckConnectionManager(SQLConnectionManager):
         )
 
     def open(self, connection):
+        # Runs on the thread that will use the connection, the first time it needs it.
         if self.invocation_canceled.is_set():
             raise DbtRuntimeError(
                 "The dbt invocation was cancelled. No further MotherDuck connections will be opened."
@@ -117,6 +118,7 @@ class MotherDuckConnectionManager(SQLConnectionManager):
         return connection
 
     def release(self):
+        # Runs on the thread that owns the connection, when it is done with it.
         # default .release() just .close()s the connections,
         # we want to reuse them within a dbt thread.
         # .set_connection_name() will find open connections per thread if they are not closed
@@ -231,6 +233,7 @@ class MotherDuckConnectionManager(SQLConnectionManager):
     # thread may be reading from it at that moment, and closing the connection under
     # it can crash the whole process.
     def cancel_open(self):
+        # Runs on dbt's main thread.
         # Refuse new queries and connections first, so nothing new starts while the
         # running ones are being stopped. dbt then waits for the model threads to
         # finish.
@@ -420,6 +423,7 @@ class MotherDuckConnectionManager(SQLConnectionManager):
 
     @contextmanager
     def exception_handler(self, sql):
+        # Runs on the thread whose query failed, which owns the connection.
         try:
             yield
         except psycopg.Error as exc:
