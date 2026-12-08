@@ -301,8 +301,7 @@ def materialize(df, con):
 
   {%- set quoted = [] -%}
   {%- for col in parts -%}
-    {%- set escaped = col | replace('"', '""') -%}
-    {%- do quoted.append(adapter.quote(escaped)) -%}
+    {%- do quoted.append(adapter.quote(col)) -%}
   {%- endfor -%}
   {{ return(quoted | join(', ')) }}
 {%- endmacro %}
