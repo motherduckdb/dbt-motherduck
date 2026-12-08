@@ -1,0 +1,22 @@
+version: 2
+multi-ecosystem-groups:
+  weekly-chores:
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Europe/Amsterdam
+updates:
+  - package-ecosystem: uv
+    directory: /
+    multi-ecosystem-group: weekly-chores
+    patterns: ["*"]
+    versioning-strategy: lockfile-only
+    open-pull-requests-limit: 1
+    allow:
+      - dependency-type: all
+  - package-ecosystem: github-actions
+    directory: /
+    multi-ecosystem-group: weekly-chores
+    patterns: ["*"]
+    open-pull-requests-limit: 1

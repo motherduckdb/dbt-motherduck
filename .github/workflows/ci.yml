@@ -27,6 +27,16 @@ jobs:
       pull-requests: read
     outputs:
       changelog: ${{ steps.paths.outputs.changelog }}
+      # Minimum-dependency tests run on manual runs, on PRs that change
+      # pyproject.toml, and on the weekly Dependabot PR (which only changes uv.lock).
+      # Prepare release dispatches CI on the release PR, so they also gate every
+      # release.
+      minimum: >-
+        ${{ github.event_name == 'workflow_dispatch'
+            || (github.event_name == 'pull_request'
+                && (steps.paths.outputs.dependencies == 'true'
+                    || (github.event.pull_request.user.login == 'dependabot[bot]'
+                        && startsWith(github.head_ref, 'dependabot/weekly-chores-')))) }}
       package: ${{ steps.paths.outputs.package }}
       tests: ${{ steps.paths.outputs.tests }}
     steps:
@@ -41,12 +51,15 @@ jobs:
               - 'pyproject.toml'
             changelog:
               - added|modified: '.changes/unreleased/**.yaml'
+            dependencies:
+              - 'pyproject.toml'
             tests:
               - 'src/**'
               - 'tests/**'
               - 'pyproject.toml'
               - 'uv.lock'
-              - '.github/workflows/ci.yml'
+              - '.github/dependabot.yml'
+              - '.github/workflows/**'
 
   changelog:
     needs: changes
@@ -106,6 +119,44 @@ jobs:
       - name: Test installed wheel
         run: uv run --no-sync pytest tests/packaging
 
+  minimum:
+    name: minimum dependencies (${{ matrix.suite }})
+    needs: changes
+    if: needs.changes.outputs.minimum == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: unit
+            pytest-args: -m unit
+          - suite: integration native
+            pytest-args: -m integration -ra -n 8 --database-type native
+          - suite: integration ducklake
+            pytest-args: -m integration -ra -n 8 --database-type ducklake
+    env:
+      DBT_ENV_SECRET_MOTHERDUCK_TOKEN: ${{ secrets.DBT_ENV_SECRET_MOTHERDUCK_TOKEN }}
+      # Distinct from the integration job's run IDs in the same workflow run.
+      MOTHERDUCK_TEST_RUN_ID: >-
+        ${{ github.ref_name }}-${{ github.run_number }}-${{ github.run_attempt }}-minimum-${{ strategy.job-index }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          enable-cache: true
+          python-version: "3.10"
+      - name: Install minimum dependencies
+        # Resolve independently of the committed lockfile; keep transitive
+        # dependencies current rather than testing every historical version.
+        run: uv sync --no-editable --no-default-groups --group test --resolution lowest-direct --upgrade
+      - name: Report versions
+        run: |
+          uv run --no-sync dbt --version
+          uv pip list
+      - name: Run tests
+        run: uv run --no-sync pytest ${{ matrix.pytest-args }}
+
   integration:
     name: integration (${{ matrix.database-type }})
     needs: changes
@@ -138,7 +189,7 @@ jobs:
   summary:
     name: CI summary
     if: always()
-    needs: [changes, changelog, lint, unit, integration]
+    needs: [changes, changelog, lint, unit, minimum, integration]
     runs-on: ubuntu-latest
     steps:
       - name: Check CI results
@@ -148,8 +199,10 @@ jobs:
           CHANGELOG_RESULT: ${{ needs.changelog.result }}
           LINT_RESULT: ${{ needs.lint.result }}
           UNIT_RESULT: ${{ needs.unit.result }}
+          MINIMUM_RESULT: ${{ needs.minimum.result }}
           INTEGRATION_RESULT: ${{ needs.integration.result }}
           TESTS_REQUIRED: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.tests == 'true' }}
+          MINIMUM_REQUIRED: ${{ needs.changes.outputs.minimum }}
           CHANGELOG_REQUIRED: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'skip:changelog-check') }}
         run: |
           check_job() {
@@ -165,4 +218,5 @@ jobs:
           check_job changelog "$CHANGELOG_RESULT" "$CHANGELOG_REQUIRED"
           check_job lint "$LINT_RESULT" "$TESTS_REQUIRED"
           check_job unit "$UNIT_RESULT" "$TESTS_REQUIRED"
+          check_job minimum "$MINIMUM_RESULT" "$MINIMUM_REQUIRED"
           check_job integration "$INTEGRATION_RESULT" "$TESTS_REQUIRED"

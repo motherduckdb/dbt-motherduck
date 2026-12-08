@@ -11,7 +11,7 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = [
-    "certifi",
+    "certifi>=2026.1.4",
     "dbt-core>=1.12.5,<1.13",
     "dbt-adapters>=1.24.5,<2",
     "dbt-common>=1.37.5,<2",
@@ -20,7 +20,7 @@ dependencies = [
 ]
 
 [dependency-groups]
-test = ["pytest>=8,<10", "pytest-xdist>=3.8,<4", "dbt-tests-adapter>=1.20,<1.21"]
+test = ["pytest>=9,<10", "pytest-xdist>=3.8,<4", "dbt-tests-adapter>=1.20,<1.21"]
 lint = ["ruff>=0.16.10,<1"]
 
 [tool.uv]

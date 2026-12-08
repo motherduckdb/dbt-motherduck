@@ -136,7 +136,9 @@ jobs:
         run: cat "$RELEASE_NOTES" >> "$GITHUB_STEP_SUMMARY"
       # Pushes from this workflow's token don't trigger other workflows, so CI is
       # dispatched on the pull request branch to report the check the branch
-      # requires. A rerun before merging replaces the branch with a fresh batch.
+      # requires. As a manual run, it includes the minimum-dependency tests, so
+      # a release can't merge without them. A rerun before merging replaces the
+      # branch with a fresh batch.
       - name: Open changelog pull request
         if: ${{ !inputs.dry_run }}
         env:
