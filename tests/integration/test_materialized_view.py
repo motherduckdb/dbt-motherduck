@@ -6,27 +6,16 @@ that needs triggers probes for them and skips until MotherDuck enables them;
 TestMaterializedViewTriggersRejected checks the failure in the meantime.
 """
 
-import re
-
 import pytest
 from dbt.tests.util import run_dbt, run_dbt_and_capture, write_file
 
 STRATEGIES = ("merge", "delete+insert")
 
 
-def server_version(project):
-    (version,) = project.run_sql("select version()", fetch="one")
-    match = re.search(r"DuckDB v?(\d+)\.(\d+)\.(\d+)", version)
-    return tuple(int(part) for part in match.groups())
-
-
-def multiple_merge_triggers_ok(project):
-    # DuckDB 2.0.x fails writes to a table with two MERGE triggers for one event.
-    return server_version(project) >= (2, 1, 0)
-
-
 def default_strategy(project):
-    return "merge" if multiple_merge_triggers_ok(project) else "delete+insert"
+    # dbt doesn't detect the DuckDB version, and 2.0.x fails writes to a table with two
+    # MERGE triggers for one event, so delete+insert is always the default.
+    return "delete+insert"
 
 
 def triggers_supported(project):
@@ -502,14 +491,8 @@ class TestMaterializedViewSharedUpstreamMerge:
     def test_two_merge_views(self, project):
         create_sources(project)
         run_dbt(["run", "-s", "totals_a"])
-        ok = multiple_merge_triggers_ok(project)
-        results = run_dbt(["run", "-s", "totals_b"], expect_pass=ok)
-        if ok:
-            for mv in ("totals_a", "totals_b"):
-                assert_triggers_are(project, mv, 1, "merge")
-                exercise_dml(project, mv, ORDER_TOTALS_BY_CUSTOMER_QUERY)
-            return
-        # DuckDB 2.0.x: the second merge view is refused instead of breaking the upstream
+        results = run_dbt(["run", "-s", "totals_b"], expect_pass=False)
+        # The second merge view is refused instead of breaking the upstream on DuckDB 2.0.x
         assert "refresh_strategy='merge' can't share upstream" in results[0].message
         assert mv_triggers(project, "totals_b") == []
         exercise_dml(project, "totals_a", ORDER_TOTALS_BY_CUSTOMER_QUERY)
@@ -580,8 +563,8 @@ class TestMaterializedViewUpstreamErrors:
 
 @pytest.mark.usefixtures("requires_triggers")
 class TestMaterializedViewConcurrentMergeViews:
-    """Four merge views on one upstream, built by one run with 4 threads. On DuckDB 2.0.x
-    the builds can't see each other's uncommitted triggers, so they coordinate through the
+    """Four merge views on one upstream, built by one run with 4 threads. The builds
+    can't see each other's uncommitted triggers, so they coordinate through the
     adapter: exactly one keeps the upstream and the others fail before building anything."""
 
     @pytest.fixture(scope="class")
@@ -598,20 +581,16 @@ class TestMaterializedViewConcurrentMergeViews:
 
     def test_concurrent_merge_views(self, project):
         create_sources(project)
-        ok = multiple_merge_triggers_ok(project)
-        results = run_dbt(["run", "--threads", "4"], expect_pass=ok)
+        results = run_dbt(["run", "--threads", "4"], expect_pass=False)
         attached = [
             f"merge_{i}" for i in range(4) if mv_triggers(project, f"merge_{i}")
         ]
-        if ok:
-            assert len(attached) == 4
-        else:
-            assert len(attached) == 1
-            failed = [r for r in results if r.status == "error"]
-            assert len(failed) == 3
-            for r in failed:
-                assert "being built by this dbt run" in r.message
-                assert attached[0] in r.message
+        assert len(attached) == 1
+        failed = [r for r in results if r.status == "error"]
+        assert len(failed) == 3
+        for r in failed:
+            assert "being built by this dbt run" in r.message
+            assert attached[0] in r.message
         s = project.test_schema
         project.run_sql(f"insert into {s}.orders values (99, 1, 1)")
         project.run_sql(f"delete from {s}.orders where order_id = 2")

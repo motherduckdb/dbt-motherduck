@@ -43,7 +43,7 @@ group by all
 
 In `keyed` mode, dbt assumes that a row in an upstream table with key value _K_ only affects the view's row for _K_. An upstream table that doesn't have every `refresh_key` column, such as a lookup table joined on another column, gets full-refresh triggers instead.
 
-`refresh_strategy` defaults to `merge` on DuckDB 2.1 and later, and to `delete+insert` on 2.0.x. DuckDB 2.0.x fails every write to a table that carries two `MERGE` triggers for the same event, which happens with two `merge` views on one upstream. On 2.0.x, dbt refuses to build a second `merge` view on an upstream that already has one.
+`refresh_strategy` defaults to `delete+insert`. DuckDB 2.0.x fails every write to a table that carries two `MERGE` triggers for the same event, which happens with two `merge` views on one upstream. That's fixed in DuckDB 2.1, but dbt doesn't check the DuckDB version, so it always refuses to build a second `merge` view on an upstream that already has one.
 
 ## Triggers
 

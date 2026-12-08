@@ -1,6 +1,5 @@
 # SQL helpers and staging hooks adapted from dbt-duckdb commit
 # acdab5dfc85715572bbf43fcf2b318a5ed1bfa16, dbt/adapters/duckdb/impl.py.
-import re
 from collections import defaultdict
 from datetime import date
 from threading import Lock
@@ -37,15 +36,6 @@ from dbt.adapters.motherduck.flights import (
     unsupported_submission_message,
 )
 from dbt.adapters.motherduck.relation import MotherDuckRelation
-
-# `select version()` on the PG endpoint reads like
-# "PostgreSQL 18.2 on MotherDuck running DuckDB v2.0.1".
-_DUCKDB_VERSION_PATTERN = re.compile(r"DuckDB v?(\d+)\.(\d+)\.(\d+)")
-# CREATE TRIGGER (used by the materialized_view materialization) arrived in DuckDB 2.0.
-DUCKDB_TRIGGERS_VERSION = (2, 0, 0)
-# DuckDB 2.0.x fails every write to a table with two MERGE triggers for the same event.
-# Fixed in the 2.1.0 development builds; check this against the 2.1.0 release.
-DUCKDB_MULTIPLE_MERGE_TRIGGERS_VERSION = (2, 1, 0)
 
 
 class MotherDuckAdapter(SQLAdapter):
@@ -88,8 +78,8 @@ class MotherDuckAdapter(SQLAdapter):
         self._temp_relations_lock = Lock()
         self._flight_runner: FlightRunner | None = None
         self._flight_runner_lock = Lock()
-        self._duckdb_version: tuple[int, int, int] | None = None
-        self._duckdb_version_lock = Lock()
+        self._supports_triggers: bool | None = None
+        self._supports_triggers_lock = Lock()
         # upstream relation -> the merge materialized_view that put MERGE triggers on it
         # during this invocation (see claim_mv_merge_upstream)
         self._mv_merge_claims: dict[str, str] = {}
@@ -364,38 +354,20 @@ class MotherDuckAdapter(SQLAdapter):
         )
         return {**parsed_model, FLIGHT_NAME_KEY: name}
 
-    def _duckdb_version_tuple(self) -> tuple[int, int, int]:
-        # Pre-release builds (e.g. v2.1.0-alpha...) count as their base version.
-        with self._duckdb_version_lock:
-            if self._duckdb_version is None:
-                _, table = self.execute("SELECT version()", fetch=True)
-                text = str(table.rows[0][0]) if table.rows else ""
-                match = _DUCKDB_VERSION_PATTERN.search(text)
-                if match is None:
-                    raise DbtRuntimeError(
-                        f"Unable to determine the DuckDB version from version(): {text!r}"
-                    )
-                self._duckdb_version = (
-                    int(match.group(1)),
-                    int(match.group(2)),
-                    int(match.group(3)),
-                )
-            return self._duckdb_version
-
-    @available
-    def duckdb_version(self) -> str:
-        """The DuckDB version MotherDuck runs, e.g. '2.0.1'."""
-        return ".".join(str(part) for part in self._duckdb_version_tuple())
-
     @available
     def supports_triggers(self) -> bool:
-        """Whether the server's DuckDB has CREATE TRIGGER (2.0 or later)."""
-        return self._duckdb_version_tuple() >= DUCKDB_TRIGGERS_VERSION
-
-    @available
-    def supports_multiple_merge_triggers(self) -> bool:
-        """Whether one table can carry several MERGE triggers for the same event."""
-        return self._duckdb_version_tuple() >= DUCKDB_MULTIPLE_MERGE_TRIGGERS_VERSION
+        """Whether the server's DuckDB has triggers, which arrived in DuckDB 2.0 together with
+        duckdb_triggers(). Looks the function up rather than calling it, since a failed query
+        would abort the caller's transaction."""
+        with self._supports_triggers_lock:
+            if self._supports_triggers is None:
+                _, table = self.execute(
+                    "SELECT count(*) FROM duckdb_functions() "
+                    "WHERE function_name = 'duckdb_triggers'",
+                    fetch=True,
+                )
+                self._supports_triggers = bool(table.rows and table.rows[0][0])
+            return self._supports_triggers
 
     @available
     def claim_mv_merge_upstream(
@@ -403,8 +375,9 @@ class MotherDuckAdapter(SQLAdapter):
     ) -> str | None:
         """Claim `upstream` for the MERGE triggers of `materialized_view` in this run.
 
-        On DuckDB 2.0.x one table can carry MERGE triggers from only one materialized view.
-        Views built concurrently can't see each other's uncommitted triggers, so the threads
+        DuckDB 2.0.x fails every write to a table with two MERGE triggers for the same event,
+        and dbt doesn't detect the version, so one table carries MERGE triggers from only one
+        materialized view. Views built concurrently can't see each other's uncommitted triggers, so the threads
         of one dbt invocation coordinate here instead: the first view to claim an upstream
         keeps it. Returns None when the claim succeeds (or the view already holds it), else
         the view that holds it.
@@ -418,7 +391,7 @@ class MotherDuckAdapter(SQLAdapter):
         if not self.supports_triggers():
             raise DbtRuntimeError(
                 f"{feature} requires DuckDB 2.0 or later, which added CREATE TRIGGER. "
-                f"MotherDuck is running DuckDB {self.duckdb_version()}."
+                "This MotherDuck server's DuckDB has no duckdb_triggers()."
             )
 
     @available
