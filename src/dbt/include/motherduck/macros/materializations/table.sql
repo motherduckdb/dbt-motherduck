@@ -14,7 +14,7 @@
   /*
       See ../view/view.sql for more information about this relation.
   */
-  {%- set backup_relation_type = 'table' if existing_relation is none else existing_relation.type -%}
+  {%- set backup_relation_type = 'table' if existing_relation is none or existing_relation.is_materialized_view else existing_relation.type -%}
   {%- set backup_relation = make_backup_relation(target_relation, backup_relation_type) -%}
   -- as above, the backup_relation should not already exist
   {%- set preexisting_backup_relation = load_cached_relation(backup_relation) -%}

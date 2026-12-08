@@ -107,20 +107,34 @@ def materialize(df, con):
   );
 {% endmacro %}
 
+{#-- A materialized_view is a table whose triggers live on its upstreams: drop them along
+     with it, or the next write upstream fails. --#}
 {% macro motherduck__drop_relation(relation) -%}
+  {% set relation_type = relation.type %}
+  {% if relation.is_materialized_view %}
+    {% do motherduck__drop_mv_triggers(motherduck__get_mv_triggers_for(relation)) %}
+    {% set relation_type = 'table' %}
+  {% endif %}
   {% call statement('drop_relation', auto_begin=False) -%}
     {% if adapter.is_ducklake(relation) %}
-      drop {{ relation.type }} if exists {{ relation }}
+      drop {{ relation_type }} if exists {{ relation }}
     {% else %}
-      drop {{ relation.type }} if exists {{ relation }} cascade
+      drop {{ relation_type }} if exists {{ relation }} cascade
     {% endif %}
   {%- endcall %}
 {% endmacro %}
 
+{#-- Renaming a materialized_view's table (to back it up) ends it: its triggers are named
+     for the old name and write into it, so they go first. --#}
 {% macro motherduck__rename_relation(from_relation, to_relation) -%}
   {% set target_name = adapter.quote_as_configured(to_relation.identifier, 'identifier') %}
+  {% set relation_type = to_relation.type %}
+  {% if from_relation.is_materialized_view %}
+    {% do motherduck__drop_mv_triggers(motherduck__get_mv_triggers_for(from_relation)) %}
+  {% endif %}
+  {% if relation_type == 'materialized_view' %}{% set relation_type = 'table' %}{% endif %}
   {% call statement('rename_relation') -%}
-    alter {{ to_relation.type }} {{ from_relation }} rename to {{ target_name }}
+    alter {{ relation_type }} {{ from_relation }} rename to {{ target_name }}
   {%- endcall %}
 {% endmacro %}
 
@@ -190,10 +204,15 @@ def materialize(df, con):
   {% call statement('list_relations_without_caching', fetch_result=True) -%}
     select
       database: '{{ schema_relation.database | replace("'", "''") }}',
-      name: table_name,
-      schema: schema_name,
+      name: __dbt_tables.table_name,
+      schema: __dbt_tables.schema_name,
+      {% if adapter.supports_triggers() -%}
+      type: case when {{ motherduck__mv_is_materialized_view_sql('__dbt_tables.database_name', '__dbt_tables.schema_name', '__dbt_tables.table_name') }}
+        then 'materialized_view' else 'table' end
+      {%- else -%}
       type: 'table'
-    from duckdb_tables()
+      {%- endif %}
+    from duckdb_tables() __dbt_tables
     where lower(schema_name) = '{{ schema_relation.schema | lower | replace("'", "''") }}'
       and lower(database_name) = '{{ schema_relation.database | lower | replace("'", "''") }}'
 
@@ -332,7 +351,7 @@ def materialize(df, con):
      table in place: it keeps the table and its triggers, and the rows loaded next fire
      them. --#}
 {% macro motherduck__reset_csv_table(model, full_refresh, old_relation, agate_table) %}
-  {% if not full_refresh or not old_relation.is_table or not adapter.supports_triggers()
+  {% if not full_refresh or not (old_relation.is_table or old_relation.is_materialized_view) or not adapter.supports_triggers()
         or not motherduck__get_mv_triggers_on(old_relation) %}
     {{ return(default__reset_csv_table(model, full_refresh, old_relation, agate_table)) }}
   {% endif %}

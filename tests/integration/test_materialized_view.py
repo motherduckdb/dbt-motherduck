@@ -181,15 +181,31 @@ def assert_mv_current(project, mv_name, query):
 
 
 def mv_triggers(project, mv_name, schema=None):
-    """(table_name, trigger_name) of the triggers that maintain one view, on any table."""
+    """(table_name, trigger_name) of the triggers that maintain one view, on any table, with
+    the version field (the last part of the name) left off."""
     schema = schema or project.test_schema
-    return rows(
-        project,
-        f"""
-        select table_name, trigger_name from duckdb_triggers()
-        where starts_with(trigger_name, 'dbt_mv:{schema}:{mv_name}:')
-        """,
-    )
+    return [
+        (table, ":".join(name.split(":")[:5]))
+        for table, name in rows(
+            project,
+            f"""
+            select table_name, trigger_name from duckdb_triggers()
+            where starts_with(trigger_name, 'dbt_mv:{schema}:{mv_name}:')
+            """,
+        )
+    ]
+
+
+def mv_versions(project, mv_name):
+    """The version fields of a view's triggers: '<definition hash>-<settings hash>'."""
+    return {
+        name.split(":")[5]
+        for (name,) in rows(
+            project,
+            "select trigger_name from duckdb_triggers() "
+            f"where starts_with(trigger_name, 'dbt_mv:{project.test_schema}:{mv_name}:')",
+        )
+    }
 
 
 def assert_triggers_are(project, mv_name, upstream_count, strategy):
@@ -691,3 +707,185 @@ select sum(v) as total from {{ ref('events') }}
         assert rows(project, f"select note from {s}.events limit 1") == [("x",)]
         project.run_sql(f"insert into {s}.events values (3, 5, 'y')")
         assert rows(project, f"select total from {s}.event_totals") == [(35,)]
+
+
+# ---------------------------------------------------------------------------------------
+# dbt's materialized view flow: refresh, alter, rebuild, on_configuration_change
+# ---------------------------------------------------------------------------------------
+
+
+def order_totals_with(meta=None, **config):
+    """order_totals_full_sql with settings under meta and other config at the root."""
+    args = "".join(f", {k}={v!r}" for k, v in config.items())
+    if meta:
+        args += f", meta={meta!r}"
+    return order_totals_full_sql.replace(
+        "config(materialized='materialized_view')",
+        f"config(materialized='materialized_view'{args})",
+    )
+
+
+def add_marker(project, extra_columns=0):
+    """A row no trigger would write: it survives until the view's table is rebuilt (no
+    upstream writes happen in between)."""
+    values = ", ".join(["'marker'"] + ["-1"] * (2 + extra_columns))
+    project.run_sql(f"insert into {project.test_schema}.order_totals values ({values})")
+
+
+def has_marker(project):
+    return rows(
+        project,
+        f"select count(*) from {project.test_schema}.order_totals "
+        "where region_code = 'marker'",
+    ) == [(1,)]
+
+
+def catalog_type(project, name):
+    catalog = run_dbt(["docs", "generate"])
+    return catalog.nodes[f"model.test.{name}"].metadata.type
+
+
+def write_model(project, name, sql):
+    write_file(sql, project.project_root, "models", f"{name}.sql")
+
+
+class TestMaterializedViewLifecycle(BaseMaterializedView):
+    def test_lifecycle(self, project):
+        s = project.test_schema
+        default = default_strategy(project)
+        other = "delete+insert" if default == "merge" else "merge"
+        assert catalog_type(project, "order_totals") == "MATERIALIZED VIEW"
+        assert catalog_type(project, "customers") == "BASE TABLE"
+        (version,) = mv_versions(project, "order_totals")
+        definition, settings = version.split("-")
+
+        # Nothing changed: refresh is a no-op, the table and triggers stay
+        add_marker(project)
+        results = run_dbt(["run", "-s", "order_totals"])
+        assert results[0].adapter_response.get("_message") == "REFRESH"
+        assert has_marker(project)
+        assert mv_versions(project, "order_totals") == {version}
+
+        # Only the refresh settings changed: alter swaps the triggers, the table stays
+        write_model(
+            project, "order_totals", order_totals_with({"refresh_strategy": other})
+        )
+        results = run_dbt(["run", "-s", "order_totals"])
+        assert results[0].adapter_response.get("_message") == "ALTER"
+        assert has_marker(project)
+        assert_triggers_are(project, "order_totals", 2, other)
+        (altered,) = mv_versions(project, "order_totals")
+        assert altered.split("-")[0] == definition
+        assert altered.split("-")[1] != settings
+        project.run_sql(f"delete from {s}.order_totals where region_code = 'marker'")
+        exercise_dml(project, "order_totals", ORDER_TOTALS_FULL_QUERY)
+
+        # on_configuration_change='continue' leaves the view as it is, with a warning
+        add_marker(project)
+        write_model(
+            project,
+            "order_totals",
+            order_totals_with(
+                {"refresh_strategy": default}, on_configuration_change="continue"
+            ),
+        )
+        _, out = run_dbt_and_capture(["run", "-s", "order_totals"])
+        assert "on_configuration_change` was set to `continue`" in out
+        assert has_marker(project)
+        assert mv_versions(project, "order_totals") == {altered}
+
+        # ... and 'fail' fails the model
+        write_model(
+            project,
+            "order_totals",
+            order_totals_with(
+                {"refresh_strategy": default}, on_configuration_change="fail"
+            ),
+        )
+        run_dbt(["run", "-s", "order_totals"], expect_pass=False)
+        assert has_marker(project)
+        assert mv_versions(project, "order_totals") == {altered}
+
+        # A new model SQL rebuilds the table
+        biggest = "count(*) as n, max(o.amount) as biggest"
+        write_model(
+            project,
+            "order_totals",
+            order_totals_with().replace("count(*) as n", biggest),
+        )
+        run_dbt(["run", "-s", "order_totals"])
+        assert not has_marker(project)
+        (rebuilt,) = mv_versions(project, "order_totals")
+        assert rebuilt.split("-")[0] != definition
+        assert_mv_current(
+            project,
+            "order_totals",
+            ORDER_TOTALS_FULL_QUERY.replace("count(*) as n", biggest),
+        )
+
+        # --full-refresh rebuilds it even when nothing changed
+        add_marker(project, extra_columns=1)
+        run_dbt(["run", "-s", "order_totals", "--full-refresh"])
+        assert not has_marker(project)
+        assert mv_versions(project, "order_totals") == {rebuilt}
+
+
+select_star_sql = """
+{{ config(materialized='materialized_view') }}
+select * from {{ ref('customers') }}
+"""
+
+
+class TestMaterializedViewUpstreamColumnsChange:
+    """The model SQL is unchanged, but `select *` now returns a new upstream column: dbt
+    sees the columns changed and rebuilds the view."""
+
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {"customers.sql": customers_sql, "everyone.sql": select_star_sql}
+
+    def test_new_upstream_column_rebuilds(self, project, requires_triggers):
+        s = project.test_schema
+        run_dbt(["run"])
+        write_model(project, "customers", customers_new_column_sql)
+        run_dbt(["run"])
+        columns = rows(project, f"select column_name from (describe {s}.everyone)")
+        assert sorted(c for (c,) in columns) == ["customer_id", "extra", "region_code"]
+        assert_mv_current(project, "everyone", "select * from {schema}.customers")
+        project.run_sql(
+            f"insert into {s}.customers by name "
+            "select 4 as customer_id, 'west' as region_code, 1 as extra"
+        )
+        assert_mv_current(project, "everyone", "select * from {schema}.customers")
+
+
+class TestMaterializedViewSwitchAway(BaseMaterializedView):
+    """Switching to another materialization drops the view's triggers, so upstream writes
+    keep working and nothing writes into the new relation."""
+
+    def test_switch_to_view_incremental_table(self, project):
+        s = project.test_schema
+        sequence = (
+            "view",
+            "materialized_view",
+            "incremental",
+            "materialized_view",
+            "table",
+        )
+        for materialized in sequence:
+            write_model(
+                project,
+                "order_totals",
+                order_totals_full_sql.replace("materialized_view", materialized),
+            )
+            run_dbt(["run", "-s", "order_totals"])
+            is_mv = materialized == "materialized_view"
+            assert bool(mv_triggers(project, "order_totals")) == is_mv
+            expected_type = {"materialized_view": "MATERIALIZED VIEW", "view": "VIEW"}
+            assert catalog_type(project, "order_totals") == expected_type.get(
+                materialized, "BASE TABLE"
+            )
+            project.run_sql(f"insert into {s}.orders values (50, 1, 1)")
+            project.run_sql(f"delete from {s}.orders where order_id = 50")
+            if materialized != "incremental":
+                assert_mv_current(project, "order_totals", ORDER_TOTALS_FULL_QUERY)

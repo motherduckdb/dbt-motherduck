@@ -7,9 +7,9 @@
   {% set existing_relation = load_cached_relation(this) %}
   {% set target_relation = this.incorporate(type='table') %}
   {% set intermediate_relation = make_intermediate_relation(target_relation) %}
-  {% set backup_type = existing_relation.type if existing_relation else 'table' %}
+  {% set backup_type = existing_relation.type if existing_relation and not existing_relation.is_materialized_view else 'table' %}
   {% set backup_relation = make_backup_relation(target_relation, backup_type) %}
-  {% set full_refresh_mode = should_full_refresh() or (existing_relation and existing_relation.is_view) %}
+  {% set full_refresh_mode = should_full_refresh() or (existing_relation and (existing_relation.is_view or existing_relation.is_materialized_view)) %}
   {% set on_schema_change = incremental_validate_on_schema_change(config.get('on_schema_change'), default='ignore') %}
   {% set partitioned_by = none %}
   {% set sorted_by = none %}

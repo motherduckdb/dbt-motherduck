@@ -47,7 +47,19 @@ In `keyed` mode, dbt assumes that a row in an upstream table with key value _K_ 
 
 ## Triggers
 
-Triggers are named `dbt_mv:<schema>:<view>:<event>:<op>`, where `op` is `merge`, or `1_delete` and `2_insert`. They're listed in `duckdb_triggers()`. Rebuilding the view drops and recreates them together with the table in one transaction, so changing a refresh setting only needs a rebuild.
+Triggers are named `dbt_mv:<schema>:<view>:<event>:<op>:<version>`, where `op` is `merge`, or `1_delete` and `2_insert`. They're listed in `duckdb_triggers()`. `<version>` is `<definition hash>-<settings hash>`: a hash of the model SQL and its upstreams, and a hash of the refresh settings.
+
+## How dbt runs a materialized view
+
+dbt lists a table that carries its own `dbt_mv` triggers as a `materialized_view` relation (and as `MATERIALIZED VIEW` in the docs catalog), and runs the model through dbt's standard materialized view flow:
+
+- With no view yet, with `--full-refresh`, or when the relation is something else (a table, a view), dbt builds the table and its triggers, swapping out the old relation in one transaction.
+- When nothing changed, `dbt run` doesn't touch the view: its triggers already keep it current. The run reports `REFRESH`.
+- When only the `meta` settings (`refresh`, `refresh_key`, `refresh_key_upstreams`, `refresh_strategy`) changed, dbt keeps the table and swaps its triggers for new ones in one transaction. The run reports `ALTER`.
+- When the model SQL, its upstreams or its output columns changed (for example a `select *` over an upstream that gained a column), dbt rebuilds the table and its triggers.
+- `on_configuration_change` (a root config, not under `meta`) works as for other materialized views: `apply` (the default) makes the changes above, `continue` warns and leaves the view as it is, and `fail` fails the model.
+
+Switching the model to another materialization, or dropping it through dbt, drops its triggers too.
 
 To drop a view's table by hand, drop its triggers first, or use `DROP TABLE ... CASCADE`.
 
