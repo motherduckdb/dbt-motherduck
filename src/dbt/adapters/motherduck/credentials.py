@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass, field
 from typing import Any, Literal, get_args
 
@@ -8,6 +9,45 @@ from dbt_common.exceptions import DbtRuntimeError
 
 Authenticator = Literal["token", "externalbrowser"]
 AUTHENTICATORS = get_args(Authenticator)
+
+
+SHARE_ID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+
+
+def looks_like_share_url(value: str) -> bool:
+    # Case-insensitive, like parse_share_url and MotherDuck itself.
+    return value.strip().casefold().removeprefix("md:").startswith("_share/")
+
+
+def redact_share_ids(text: str) -> str:
+    """Hide the id of every share URL in text.
+
+    Whoever has the URL of a share that is not restricted can attach it, so the
+    id is kept out of logs, errors, and `dbt debug`. The share name stays.
+    """
+    return re.sub(
+        rf"(_share/[^/\s'\"]+/){SHARE_ID}", r"\1[REDACTED]", text, flags=re.IGNORECASE
+    )
+
+
+def parse_share_url(value: str) -> tuple[str, str] | None:
+    """Return (share name, `_share/<name>/<id>` path) when value is a share URL.
+
+    MotherDuck attaches a share under its share name unless an alias is given.
+    The adapter never gives one, so the share name is the database name that
+    sources use.
+    """
+    # A share URL as CREATE SHARE and the MotherDuck UI print it. The `md:` prefix
+    # is optional.
+    match = re.fullmatch(
+        rf"(?:md:)?_share/(?P<name>[^/]+)/(?P<id>{SHARE_ID})",
+        value.strip(),
+        re.IGNORECASE,
+    )
+    if match is None:
+        return None
+    name = match["name"]
+    return name, f"_share/{name}/{match['id'].lower()}"
 
 
 def _non_empty_string(value: str | None) -> bool:
@@ -140,6 +180,12 @@ class MotherDuckCredentials(Credentials):
             raise DbtRuntimeError(
                 "database must be a database name, not a connection string"
             )
+        if looks_like_share_url(self.database):
+            raise DbtRuntimeError(
+                "database must be a database dbt can write to, not a share URL. "
+                "Shares are read-only: list the share URL in attach_databases and "
+                "use the share name as the database of your sources"
+            )
         if type(self.port) is not int or not 1 <= self.port <= 65535:
             raise DbtRuntimeError("port must be an integer between 1 and 65535")
         if type(self.connect_timeout) is not int or self.connect_timeout < 1:
@@ -149,12 +195,48 @@ class MotherDuckCredentials(Credentials):
             or not name.strip()
             or "\x00" in name
             or "=" in name
-            or name.startswith(("md:", "postgres://", "postgresql://"))
+            or name.startswith(("postgres://", "postgresql://"))
+            or (name.casefold().startswith("md:") and not looks_like_share_url(name))
             for name in self.attach_databases
         ):
             raise DbtRuntimeError(
-                "attach_databases must be a list of non-empty database names, not connection strings"
+                "attach_databases must be a list of non-empty database names or share URLs "
+                "(md:_share/<share name>/<share id>), not connection strings"
             )
+        shares: dict[str, tuple[str, str]] = {}
+        # These errors name shares and never print their URLs: see redact_share_ids.
+        for position, entry in enumerate(self.attach_databases, start=1):
+            if not looks_like_share_url(entry):
+                continue
+            share = parse_share_url(entry)
+            if share is None:
+                raise DbtRuntimeError(
+                    f"attach_databases entry {position} is not a valid share URL. "
+                    "Expected md:_share/<share name>/<share id>, as printed by "
+                    "CREATE SHARE, LIST SHARES, and the MotherDuck UI"
+                )
+            name, path = share
+            other = shares.setdefault(name.casefold(), share)
+            if other[1] != path:
+                raise DbtRuntimeError(
+                    f"attach_databases lists two different shares named {name!r}. "
+                    "A share is attached under its share name, so a dbt run can use "
+                    "only one of them. Keep one per profile output"
+                )
+        if self.database.casefold() in shares:
+            name, _ = shares[self.database.casefold()]
+            raise DbtRuntimeError(
+                f"attach_databases lists a share named {name!r}, which is attached "
+                "under its share name. That is also the profile's database, and a "
+                "dbt run can use a name for only one of them"
+            )
+        for entry in self.attach_databases:
+            if not looks_like_share_url(entry) and entry.casefold() in shares:
+                raise DbtRuntimeError(
+                    f"attach_databases lists both the database {entry!r} and a share "
+                    "with that share name, which is attached under its share name. "
+                    "A dbt run can use a name for only one of them. Remove one"
+                )
         if not isinstance(self.settings, dict) or any(
             not isinstance(name, str)
             or not name.strip()
@@ -170,6 +252,13 @@ class MotherDuckCredentials(Credentials):
             self.flights = FlightConfig.from_dict(self.flights)
         elif self.flights is not None and not isinstance(self.flights, FlightConfig):
             raise DbtRuntimeError("flights must be a mapping of Flight settings")
+
+    def connection_info(self, *, with_aliases: bool = False):
+        # Feeds `dbt debug` and the `target` Jinja variable.
+        for key, value in super().connection_info(with_aliases=with_aliases):
+            if key == "attach_databases":
+                value = [redact_share_ids(entry) for entry in value]
+            yield key, value
 
     @property
     def resolved_sslrootcert(self):

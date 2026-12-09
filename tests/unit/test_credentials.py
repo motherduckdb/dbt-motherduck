@@ -4,8 +4,14 @@ import certifi
 import pytest
 from dbt_common.exceptions import DbtRuntimeError
 
-from dbt.adapters.motherduck.credentials import MotherDuckCredentials
+from dbt.adapters.motherduck.credentials import (
+    MotherDuckCredentials,
+    redact_share_ids,
+)
 from tests.unit.helpers import invoke_dbt
+
+SHARE_ID = "2c8e867d-d04e-4ee3-9b5d-48dba15c691f"
+OTHER_SHARE_ID = "e3f9c40f-9461-47ee-8f90-d21872eeb607"
 
 
 def test_defaults():
@@ -111,6 +117,30 @@ def test_certifi_default_exposed_in_target(cli_project, sslrootcert):
         {"attach_databases": [1]},
         {"attach_databases": ["other\x00"]},
         {"attach_databases": ["md:other"]},
+        {"attach_databases": ["MD:other"]},
+        # Share URLs are case-insensitive, so these are the same checks as below.
+        {
+            "attach_databases": [
+                f"_SHARE/abc/{SHARE_ID}",
+                f"md:_share/abc/{OTHER_SHARE_ID}",
+            ]
+        },
+        {"attach_databases": [f"MD:_SHARE/db/{SHARE_ID}"]},
+        {"attach_databases": [f"_SHARE/abc/{SHARE_ID}", "abc"]},
+        {"database": f"MD:_SHARE/other/{SHARE_ID}"},
+        {"attach_databases": ["_share/other"]},
+        {"attach_databases": ["md:_share/other/not-a-share-id"]},
+        {"attach_databases": [f"md:_share/other/{SHARE_ID}/extra"]},
+        {
+            "attach_databases": [
+                f"md:_share/other/{SHARE_ID}",
+                f"md:_share/OTHER/{OTHER_SHARE_ID}",
+            ]
+        },
+        {"attach_databases": [f"md:_share/other/{SHARE_ID}", "Other"]},
+        {"attach_databases": [f"md:_share/DB/{SHARE_ID}"]},
+        {"database": f"md:_share/other/{SHARE_ID}"},
+        {"database": f"_share/other/{SHARE_ID}"},
         {"attach_databases": ["host=other-server"]},
         {"settings": None},
         {"settings": []},
@@ -295,3 +325,90 @@ def test_invalid_flights_config():
             schema="main",
             flights={"timeout_sec": 0},
         )
+
+
+def test_share_urls_round_trip():
+    credentials = MotherDuckCredentials(
+        host="example.com",
+        token="secret",
+        database="db",
+        schema="main",
+        attach_databases=[
+            "other",
+            f"md:_share/hatchery-data/{SHARE_ID.upper()}",
+            f"_share/judge/{OTHER_SHARE_ID}",
+            # The same share twice is one share.
+            f"md:_share/judge/{OTHER_SHARE_ID}",
+        ],
+    )
+    assert (
+        MotherDuckCredentials.from_dict(credentials.to_dict()).attach_databases
+        == credentials.attach_databases
+    )
+
+
+@pytest.mark.parametrize(
+    "changes, message",
+    [
+        (
+            {"attach_databases": ["other", f"md:_share/other/{SHARE_ID}/extra"]},
+            "attach_databases entry 2 is not a valid share URL",
+        ),
+        (
+            {
+                "attach_databases": [
+                    f"md:_share/abc/{SHARE_ID}",
+                    f"md:_share/abc/{OTHER_SHARE_ID}",
+                ]
+            },
+            "two different shares named 'abc'",
+        ),
+        (
+            {"attach_databases": [f"md:_share/db/{SHARE_ID}"]},
+            "also the profile's database",
+        ),
+        (
+            {"attach_databases": ["abc", f"md:_share/abc/{SHARE_ID}"]},
+            "both the database 'abc' and a share",
+        ),
+        ({"database": f"md:_share/abc/{SHARE_ID}"}, "Shares are read-only"),
+    ],
+)
+def test_share_url_errors_say_what_to_fix(changes, message):
+    values = {
+        "host": "example.com",
+        "token": "secret",
+        "database": "db",
+        "schema": "main",
+        **changes,
+    }
+    with pytest.raises(DbtRuntimeError) as error:
+        MotherDuckCredentials(**values)
+    assert message in str(error.value)
+    # A share URL is an access handle for shares that are not restricted.
+    assert SHARE_ID not in str(error.value)
+    assert OTHER_SHARE_ID not in str(error.value)
+
+
+def test_share_ids_are_redacted_where_the_profile_is_printed():
+    credentials = MotherDuckCredentials(
+        host="example.com",
+        token="secret",
+        database="db",
+        schema="main",
+        attach_databases=["other", f"MD:_share/judge/{SHARE_ID.upper()}"],
+    )
+    # connection_info feeds `dbt debug` and the `target` Jinja variable.
+    assert dict(credentials.connection_info())["attach_databases"] == [
+        "other",
+        "MD:_share/judge/[REDACTED]",
+    ]
+    assert credentials.attach_databases[1].endswith(SHARE_ID.upper())
+    assert (
+        redact_share_ids(
+            f'no database/share named "_share/judge/{SHARE_ID}" found, '
+            f"nor 'md:_share/hatchery-data/{OTHER_SHARE_ID.upper()}'"
+        )
+        == 'no database/share named "_share/judge/[REDACTED]" found, '
+        "nor 'md:_share/hatchery-data/[REDACTED]'"
+    )

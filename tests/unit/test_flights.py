@@ -96,6 +96,9 @@ def test_flight_attaches_the_worker_databases():
         "ATTACH IF NOT EXISTS 'md:analytics'",
         "ATTACH IF NOT EXISTS 'md:raw'",
     ]
+    # A share declared in the profile is attached by its URL, not its name.
+    share = "_share/judge/2c8e867d-d04e-4ee3-9b5d-48dba15c691f"
+    assert attach_statements([share]) == [f"ATTACH IF NOT EXISTS 'md:{share}'"]
     source = build_source("x = 1\n", databases=["analytics"])
     assert "ATTACH IF NOT EXISTS 'md:analytics'" in source
 

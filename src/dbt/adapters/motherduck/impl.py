@@ -27,7 +27,11 @@ from sqlparse import lexer
 from dbt.adapters.motherduck.column import MotherDuckColumn
 from dbt.adapters.motherduck.config import MotherDuckConfig, MotherDuckIndexConfig
 from dbt.adapters.motherduck.connections import MotherDuckConnectionManager
-from dbt.adapters.motherduck.credentials import FlightConfig
+from dbt.adapters.motherduck.credentials import (
+    FlightConfig,
+    looks_like_share_url,
+    parse_share_url,
+)
 from dbt.adapters.motherduck.flights import (
     FLIGHT_NAME_KEY,
     FlightRunner,
@@ -354,11 +358,26 @@ class MotherDuckAdapter(SQLAdapter):
             self._warnings.add(msg)
             AdapterLogger("MotherDuck").warning(msg)
 
+    @staticmethod
+    def _reject_share_url(database, unique_id):
+        # guard against people defining a share as a target database
+        if not looks_like_share_url(database):
+            return
+        share = parse_share_url(database)
+        hint = f" {share[0]!r}" if share else ""
+        raise DbtRuntimeError(
+            f"{unique_id} sets its database to a share URL. "
+            "List the share URL in the profile's attach_databases and set the "
+            f"database to the share name{hint} instead"
+        )
+
     def _get_databases_needed(self):
+        """What every session attaches: database names, and `_share/...` paths for shares."""
         credentials = self.config.credentials
         databases = {
             name.casefold(): name
             for name in (credentials.database, *credentials.attach_databases)
+            if not looks_like_share_url(name)
         }
         manifest = self.get_macro_resolver()
         for collection in ("nodes", "sources", "functions"):
@@ -372,11 +391,19 @@ class MotherDuckAdapter(SQLAdapter):
                     if relation.external:
                         continue
                 if node.database:
+                    self._reject_share_url(node.database, node.unique_id)
                     databases.setdefault(node.database.casefold(), node.database)
                 for field in ("defer_relation", "defer_function"):
                     deferred = getattr(node, field, None)
                     if deferred is not None and deferred.database:
+                        self._reject_share_url(deferred.database, node.unique_id)
                         databases.setdefault(
                             deferred.database.casefold(), deferred.database
                         )
+        # A share declared in the profile is attached by its URL and owns its name
+        # for the run, whatever that name resolves to in the workspace.
+        for share in map(parse_share_url, credentials.attach_databases):
+            if share is not None:
+                name, path = share
+                databases[name.casefold()] = path
         return tuple(databases[key] for key in sorted(databases))
