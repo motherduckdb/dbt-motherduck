@@ -1,6 +1,8 @@
 import re
-from contextlib import contextmanager
-from threading import Event
+from contextlib import contextmanager, suppress
+from os import dup
+from socket import SHUT_RDWR, socket
+from threading import Event, Thread
 from time import perf_counter
 from traceback import format_exc
 from typing import NamedTuple
@@ -73,6 +75,7 @@ class MotherDuckConnectionManager(SQLConnectionManager):
         )
 
     def open(self, connection):
+        # Runs on the thread that will use the connection, the first time it needs it.
         if self.invocation_canceled.is_set():
             raise DbtRuntimeError(
                 "The dbt invocation was cancelled. No further MotherDuck connections will be opened."
@@ -119,6 +122,7 @@ class MotherDuckConnectionManager(SQLConnectionManager):
         return connection
 
     def release(self):
+        # Runs on the thread that owns the connection, when it is done with it.
         # default .release() just .close()s the connections,
         # we want to reuse them within a dbt thread.
         # .set_connection_name() will find open connections per thread if they are not closed
@@ -133,7 +137,11 @@ class MotherDuckConnectionManager(SQLConnectionManager):
         if connection.state != ConnectionState.OPEN:
             return
         if self.invocation_canceled.is_set():
-            self.cancel(connection)
+            # Close right away without undoing the open transaction first: MotherDuck
+            # drops it when the connection closes.
+            connection.handle.close()
+            connection.transaction_open = False
+            connection.state = ConnectionState.CLOSED
             return
 
         try:
@@ -201,8 +209,38 @@ class MotherDuckConnectionManager(SQLConnectionManager):
                 self.clear_thread_connection()
             raise
 
+    # What happens when a run is cancelled (Ctrl-C, or --fail-fast after a model
+    # fails):
+    #
+    #   dbt's main thread            each model's thread        MotherDuck
+    #   -----------------            -------------------        ----------
+    #                                sent a query, waiting ---> runs the query
+    #                                for the result
+    #   cancel_open():
+    #     refuse new queries and
+    #     new connections
+    #     cancel(), for each model's
+    #     connection:
+    #       ask MotherDuck to stop -- cancellation request ---> stops the query
+    #       the query, in the
+    #       background and without
+    #       waiting for an answer
+    #       (_send_cancel_request)
+    #       cut the connection ----> the wait ends with a
+    #                                "connection closed" error;
+    #                                closes its own connection
+    #                                and finishes
+    #   wait for all model <-------- done
+    #   threads to finish
+    #
+    # The main thread never closes a connection that a model's thread is using: that
+    # thread may be reading from it at that moment, and closing the connection under
+    # it can crash the whole process.
     def cancel_open(self):
-        # Stop late submissions before disconnecting workers; dbt then joins them.
+        # Runs on dbt's main thread.
+        # Refuse new queries and connections first, so nothing new starts while the
+        # running ones are being stopped. dbt then waits for the model threads to
+        # finish.
         self.invocation_canceled.set()
         this_connection = self.get_if_exists()
         names = []
@@ -218,15 +256,34 @@ class MotherDuckConnectionManager(SQLConnectionManager):
         return names
 
     def cancel(self, connection):
+        # This runs on dbt's main thread, not on the thread that uses the connection,
+        # so it must not close the connection: that thread may be reading from it at
+        # that moment, and closing it underneath can crash the process. Instead, make
+        # the running query fail; the thread that uses the connection then closes it.
+        handle = connection.handle
+        # Ask MotherDuck to stop the query, in the background and without waiting for
+        # an answer. The request is encrypted like the connection itself, which needs
+        # libpq 17 or newer (psycopg-binary bundles it). If the request can't be sent
+        # or gets lost, MotherDuck still stops the query once the connection is gone.
+        with suppress(Exception):
+            Thread(
+                target=_send_cancel_request,
+                args=(handle.pgconn.cancel_conn(),),
+                daemon=True,
+            ).start()
         try:
-            # direct close without explicit rollback to not wait for an active query
-            connection.handle.close()
-            connection.transaction_open = False
-            connection.state = ConnectionState.CLOSED
+            # Cut the connection, so the thread waiting for the result gets a
+            # "connection closed" error right away. We cut it through a second handle
+            # to the same network connection; closing our handle afterwards leaves the
+            # one that thread holds untouched until it closes it itself.
+            with socket(fileno=dup(handle.fileno())) as sock:
+                sock.shutdown(SHUT_RDWR)
         except Exception as exc:
             message = self._redact(str(exc), connection.credentials)
+            # Log as info, not as a warning, so --warn-error doesn't turn this into an
+            # error.
             AdapterLogger("MotherDuck").info(
-                f"Could not close connection '{connection.name}' during cancellation: {message}. "
+                f"Could not interrupt connection '{connection.name}' during cancellation: {message}. "
                 "Continuing cancelling the remaining connections."
             )
 
@@ -370,6 +427,7 @@ class MotherDuckConnectionManager(SQLConnectionManager):
 
     @contextmanager
     def exception_handler(self, sql):
+        # Runs on the thread whose query failed, which owns the connection.
         try:
             yield
         except psycopg.Error as exc:
@@ -652,3 +710,16 @@ def is_auth_failure(exc):
         exc.sqlstate == "28P01"
         or any(message in str(exc) for message in AUTH_FAILURE_MESSAGES)
     )
+
+
+def _send_cancel_request(cancel_request):
+    # Runs in the background, started by cancel(). The cancellation request asks
+    # MotherDuck to stop the query, and it can fail or never get an answer. That is
+    # fine: it only makes the query stop a bit sooner, and cancel() has already
+    # ended the wait for the query's result. Errors are ignored so they don't print a
+    # stack trace.
+    with suppress(Exception):
+        try:
+            cancel_request.blocking()
+        finally:
+            cancel_request.finish()
