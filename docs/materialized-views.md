@@ -1,7 +1,7 @@
 # Materialized views
 
 > [!WARNING]
-> **Not usable on MotherDuck yet.** This materialization relies on DuckDB triggers. MotherDuck runs DuckDB 2.0.1, which has `CREATE TRIGGER`, but MotherDuck still rejects it with `Triggers are not yet supported in MotherDuck databases`, for both native and DuckLake databases. Until MotherDuck enables triggers, building a `materialized_view` model fails at the first `CREATE TRIGGER`, and nothing else changes for other models.
+> **Not usable on MotherDuck yet.** This materialization relies on DuckDB triggers. MotherDuck runs DuckDB 2.0.1, which has `CREATE TRIGGER`, but MotherDuck still rejects it, for both native and DuckLake databases (as of December 2026 with a binder error such as `Catalog "..." does not exist`; earlier with `Triggers are not yet supported in MotherDuck databases`). Until MotherDuck enables triggers, building a `materialized_view` model fails at the first `CREATE TRIGGER`, and nothing else changes for other models.
 
 The `materialized_view` materialization builds a table from the model's SQL, then uses DuckDB [triggers](https://duckdb.org/docs/stable/sql/statements/create_trigger) to keep it current. dbt creates `AFTER INSERT | UPDATE | DELETE ... FOR EACH STATEMENT` triggers on every table the model reads through `ref()` or `source()`, including tables reached through ephemeral models.
 
@@ -51,13 +51,13 @@ Triggers are named `dbt_mv:<schema>:<view>:<event>:<op>:<version>`, where `op` i
 
 ## How dbt runs a materialized view
 
-dbt lists a table that carries its own `dbt_mv` triggers as a `materialized_view` relation (and as `MATERIALIZED VIEW` in the docs catalog), and runs the model through dbt's standard materialized view flow:
+dbt lists a table that carries its own `dbt_mv` triggers as a `materialized_view` relation (and as `MATERIALIZED VIEW` in the docs catalog), and runs the model with dbt's default `materialized_view` materialization, which this adapter supplies the SQL for:
 
-- With no view yet, with `--full-refresh`, or when the relation is something else (a table, a view), dbt builds the table and its triggers, swapping out the old relation in one transaction.
-- When nothing changed, `dbt run` doesn't touch the view: its triggers already keep it current. The run reports `REFRESH`.
-- When only the `meta` settings (`refresh`, `refresh_key`, `refresh_key_upstreams`, `refresh_strategy`) changed, dbt keeps the table and swaps its triggers for new ones in one transaction. The run reports `ALTER`.
+- With no view yet, with `--full-refresh`, or when the relation is something else (a table, a view), dbt drops the old relation and builds the table and its triggers in one transaction.
+- When nothing changed, `dbt run` doesn't touch the view: its triggers already keep it current.
+- When only the `meta` settings (`refresh`, `refresh_key`, `refresh_key_upstreams`, `refresh_strategy`) changed, dbt keeps the table and swaps its triggers for new ones in one transaction.
 - When the model SQL, its upstreams or its output columns changed (for example a `select *` over an upstream that gained a column), dbt rebuilds the table and its triggers.
-- `on_configuration_change` (a root config, not under `meta`) works as for other materialized views: `apply` (the default) makes the changes above, `continue` warns and leaves the view as it is, and `fail` fails the model.
+- `on_configuration_change` (a root config, not under `meta`) works as for other materialized views: `apply` (the default) makes the changes above, `continue` warns and leaves the view as it is, and `fail` fails the model. dbt logs what changed in each case.
 
 SQL that renders differently on every run, such as `{{ invocation_id }}`, `{{ run_started_at }}` or a timestamp var, counts as a changed definition, so dbt rebuilds the view on every run. Values computed by the query itself, like `current_date`, don't trigger rebuilds, and the view only picks up their new value when an upstream write refreshes it.
 
