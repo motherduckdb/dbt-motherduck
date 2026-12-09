@@ -28,6 +28,10 @@ def model(dbt, session):
 """
 
 
+def flight_runner(config, **kwargs):
+    return FlightRunner(config, database="db", **kwargs)
+
+
 def parsed_model(**config):
     return {
         "package_name": "my_project",
@@ -67,11 +71,11 @@ class FakeCursor:
 def test_flight_name_comes_from_the_macro():
     model = parsed_model()
     model[FLIGHT_NAME_KEY] = "my-custom-flight"
-    assert FlightRunner(FlightConfig()).flight_name(model) == "my-custom-flight"
+    assert flight_runner(FlightConfig()).flight_name(model) == "my-custom-flight"
 
 
 def test_flight_name_falls_back_when_the_macro_did_not_run():
-    name = FlightRunner(FlightConfig()).flight_name(parsed_model())
+    name = flight_runner(FlightConfig()).flight_name(parsed_model())
     assert name == "dbt-my_project-my_db-main-my_model"
 
 
@@ -91,7 +95,7 @@ def test_flight_name_rejects_an_empty_macro_result():
 
 
 def test_flight_attaches_the_worker_databases():
-    # A fresh md: session does not see the database the Postgres worker uses.
+    # The Flight's session starts with the profile database only.
     assert attach_statements(["analytics", "raw"]) == [
         "ATTACH IF NOT EXISTS 'md:analytics'",
         "ATTACH IF NOT EXISTS 'md:raw'",
@@ -99,23 +103,32 @@ def test_flight_attaches_the_worker_databases():
     # A share declared in the profile is attached by its URL, not its name.
     share = "_share/judge/2c8e867d-d04e-4ee3-9b5d-48dba15c691f"
     assert attach_statements([share]) == [f"ATTACH IF NOT EXISTS 'md:{share}'"]
-    source = build_source("x = 1\n", databases=["analytics"])
+    source = build_source("x = 1\n", databases=["analytics"], database="db")
     assert "ATTACH IF NOT EXISTS 'md:analytics'" in source
 
 
 def test_build_source_appends_entrypoint():
-    source = build_source(COMPILED_CODE)
+    source = build_source(COMPILED_CODE, database="db")
     assert source.startswith("def model(dbt, session):")
     assert "def main():" in source
-    assert 'duckdb.connect("md:")' in source
     assert "__dbt_settings = []" in source
+
+
+def test_flight_connects_to_the_profile_database_in_single_attach_mode():
+    # Like the dbt worker sessions: a share from attach_databases must not stay
+    # attached to the workspace, nor lose to a workspace database with its name.
+    source = build_source(COMPILED_CODE, database="analytics")
+    assert "__dbt_database = 'analytics'" in source
+    assert '"md:" + __dbt_database' in source
+    assert 'config={"motherduck_attach_mode": "single"}' in source
+    compile(source, "flight.py", "exec")
 
 
 def test_build_source_rejects_oversized_model():
     with pytest.raises(
         DbtRuntimeError, match="too large to run as a MotherDuck Flight"
     ):
-        build_source("# " + "x" * (200 * 1024))
+        build_source("# " + "x" * (200 * 1024), database="db")
 
 
 def test_build_source_applies_profile_settings_and_drops_secrets():
@@ -132,7 +145,7 @@ def test_build_source_applies_profile_settings_and_drops_secrets():
         "SET \"custom setting\" = '1'",
         "SET \"custom\" = 'a''b'",
     ]
-    source = build_source(COMPILED_CODE, settings)
+    source = build_source(COMPILED_CODE, settings, database="db")
     assert "secret-value" not in source
     assert source.count("__dbt_prepare(") == 3
 
@@ -202,7 +215,7 @@ def _runner_cursor(status="SUCCEEDED", existing=None):
 
 def test_submit_creates_runs_and_waits():
     cursor = _runner_cursor()
-    response = FlightRunner(FlightConfig()).submit(
+    response = flight_runner(FlightConfig()).submit(
         cursor, parsed_model(), COMPILED_CODE
     )
     assert response._message == "OK"
@@ -213,7 +226,7 @@ def test_submit_creates_runs_and_waits():
 
 def test_documented_status_prefix_counts_as_success():
     cursor = _runner_cursor(status="RUN_STATUS_SUCCEEDED")
-    response = FlightRunner(FlightConfig()).submit(
+    response = flight_runner(FlightConfig()).submit(
         cursor, parsed_model(), COMPILED_CODE
     )
     assert response._message == "OK"
@@ -226,9 +239,12 @@ def test_submit_reuses_an_unchanged_flight():
     cursor = _runner_cursor(existing=existing)
     config = FlightConfig()
     cursor.responses["MD_GET_FLIGHT_VERSION"] = [
-        (build_source(COMPILED_CODE), build_requirements(parsed_model(), config))
+        (
+            build_source(COMPILED_CODE, database="db"),
+            build_requirements(parsed_model(), config),
+        )
     ]
-    FlightRunner(config).submit(cursor, parsed_model(), COMPILED_CODE)
+    flight_runner(config).submit(cursor, parsed_model(), COMPILED_CODE)
     assert not cursor.sql_containing("MD_UPDATE_FLIGHT")
     assert not cursor.sql_containing("MD_CREATE_FLIGHT")
     assert cursor.sql_containing("MD_RUN_FLIGHT")
@@ -239,7 +255,7 @@ def test_submit_updates_a_changed_flight():
         ("11111111-2222-3333-4444-555555555555", "dbt-my_project-my_db-main-my_model")
     ]
     cursor = _runner_cursor(existing=existing)
-    FlightRunner(FlightConfig()).submit(cursor, parsed_model(), COMPILED_CODE)
+    flight_runner(FlightConfig()).submit(cursor, parsed_model(), COMPILED_CODE)
     assert cursor.sql_containing("MD_UPDATE_FLIGHT")
     assert not cursor.sql_containing("MD_CREATE_FLIGHT")
 
@@ -247,7 +263,7 @@ def test_submit_updates_a_changed_flight():
 def test_failure_points_at_the_logs_instead_of_dumping_them():
     cursor = _runner_cursor(status="FAILED")
     with pytest.raises(DbtRuntimeError) as excinfo:
-        FlightRunner(FlightConfig()).submit(cursor, parsed_model(), COMPILED_CODE)
+        flight_runner(FlightConfig()).submit(cursor, parsed_model(), COMPILED_CODE)
     message = str(excinfo.value)
     assert "status FAILED" in message
     assert (
@@ -260,7 +276,7 @@ def test_failure_points_at_the_logs_instead_of_dumping_them():
 def test_failure_inlines_a_log_tail_when_asked():
     cursor = _runner_cursor(status="FAILED")
     with pytest.raises(DbtRuntimeError, match="ValueError: nope"):
-        FlightRunner(FlightConfig(log_lines=20)).submit(
+        flight_runner(FlightConfig(log_lines=20)).submit(
             cursor, parsed_model(), COMPILED_CODE
         )
     assert '"limit" := 20' in cursor.sql_containing("MD_GET_FLIGHT_LOGS")[0]
@@ -279,7 +295,7 @@ def test_submit_cancels_the_run_on_timeout(monkeypatch):
     statuses = iter([[("RUNNING",)], [("CANCELLED",)]])
     cursor.responses["MD_GET_FLIGHT_RUN"] = lambda: next(statuses, [("CANCELLED",)])
     with pytest.raises(DbtRuntimeError, match="was cancelled") as excinfo:
-        FlightRunner(FlightConfig(timeout_sec=1, poll_interval_sec=1)).submit(
+        flight_runner(FlightConfig(timeout_sec=1, poll_interval_sec=1)).submit(
             cursor, parsed_model(), COMPILED_CODE
         )
     assert "Timed out" in str(excinfo.value)
@@ -290,7 +306,7 @@ def test_submit_reports_a_failed_cancel_without_masking_the_timeout(monkeypatch)
     _expire_immediately(monkeypatch)
     cursor = _runner_cursor(status="RUNNING")
     with pytest.raises(DbtRuntimeError, match="could not be cancelled") as excinfo:
-        FlightRunner(FlightConfig(timeout_sec=1, poll_interval_sec=1)).submit(
+        flight_runner(FlightConfig(timeout_sec=1, poll_interval_sec=1)).submit(
             cursor, parsed_model(), COMPILED_CODE
         )
     assert "Timed out" in str(excinfo.value)
@@ -300,7 +316,7 @@ def test_invocation_cancel_cancels_the_flight():
     cursor = _runner_cursor(status="CANCELLED")
     cursor.responses["MD_CANCEL_FLIGHT_RUN"] = [(True,)]
     with pytest.raises(DbtRuntimeError, match="dbt invocation"):
-        FlightRunner(FlightConfig(), canceled=lambda: True).submit(
+        flight_runner(FlightConfig(), canceled=lambda: True).submit(
             cursor, parsed_model(), COMPILED_CODE
         )
     assert cursor.sql_containing("MD_CANCEL_FLIGHT_RUN")
@@ -312,7 +328,7 @@ def test_a_run_that_never_stops_is_not_waited_on_forever(monkeypatch):
     cursor = _runner_cursor(status="RUNNING")
     cursor.responses["MD_CANCEL_FLIGHT_RUN"] = [(True,)]
     with pytest.raises(DbtRuntimeError, match="could not be cancelled"):
-        FlightRunner(FlightConfig(timeout_sec=1, poll_interval_sec=1)).submit(
+        flight_runner(FlightConfig(timeout_sec=1, poll_interval_sec=1)).submit(
             cursor, parsed_model(), COMPILED_CODE
         )
 
@@ -320,7 +336,7 @@ def test_a_run_that_never_stops_is_not_waited_on_forever(monkeypatch):
 def test_submit_passes_optional_flight_settings():
     cursor = _runner_cursor()
     config = FlightConfig(access_token_name="analytics-token", max_runtime_sec=900)
-    FlightRunner(config).submit(cursor, parsed_model(), COMPILED_CODE)
+    flight_runner(config).submit(cursor, parsed_model(), COMPILED_CODE)
     create = cursor.sql_containing("MD_CREATE_FLIGHT")[0]
     assert "access_token_name := 'analytics-token'" in create
     assert "max_runtime_sec := 900" in create
@@ -334,7 +350,7 @@ def test_access_token_name_is_kept_out_of_errors():
 
     cursor.responses["MD_CREATE_FLIGHT"] = echo_sql
     with pytest.raises(DbtRuntimeError) as excinfo:
-        FlightRunner(FlightConfig(access_token_name="super-secret-token")).submit(
+        flight_runner(FlightConfig(access_token_name="super-secret-token")).submit(
             cursor, parsed_model(), COMPILED_CODE
         )
     assert "super-secret-token" not in str(excinfo.value)
@@ -352,7 +368,7 @@ def test_duplicate_name_from_a_concurrent_run_updates_that_flight():
 
     cursor.responses["MD_CREATE_FLIGHT"] = create_then_conflict
     cursor.responses["MD_LIST_FLIGHTS"] = existing
-    FlightRunner(FlightConfig()).submit(cursor, parsed_model(), COMPILED_CODE)
+    flight_runner(FlightConfig()).submit(cursor, parsed_model(), COMPILED_CODE)
     assert cursor.sql_containing("MD_UPDATE_FLIGHT")
     assert cursor.sql_containing("MD_RUN_FLIGHT")
 
@@ -365,7 +381,7 @@ def test_duplicate_name_owned_by_someone_else_is_explained():
 
     cursor.responses["MD_CREATE_FLIGHT"] = conflict
     with pytest.raises(DbtRuntimeError, match="motherduck__flight_name"):
-        FlightRunner(FlightConfig()).submit(cursor, parsed_model(), COMPILED_CODE)
+        flight_runner(FlightConfig()).submit(cursor, parsed_model(), COMPILED_CODE)
 
 
 EXISTING = [
@@ -381,9 +397,9 @@ def _current_version_row(spec, **changed):
 
 def _spec(config, **model_config):
     model = parsed_model(**model_config)
-    runner = FlightRunner(config)
+    runner = flight_runner(config)
     return FlightSpec(
-        source=build_source(COMPILED_CODE),
+        source=build_source(COMPILED_CODE, database="db"),
         requirements=build_requirements(model, config),
         instance_type=runner.instance_type(model),
         access_token_name=config.access_token_name,
@@ -393,7 +409,7 @@ def _spec(config, **model_config):
 
 def test_model_instance_type_overrides_the_profile():
     cursor = _runner_cursor()
-    FlightRunner(FlightConfig(instance_type="F4")).submit(
+    flight_runner(FlightConfig(instance_type="F4")).submit(
         cursor, parsed_model(instance_type="f32"), COMPILED_CODE
     )
     assert "instance_type := 'F32'" in cursor.sql_containing("MD_CREATE_FLIGHT")[0]
@@ -405,7 +421,7 @@ def test_changing_instance_type_updates_the_flight():
     cursor.responses["MD_GET_FLIGHT_VERSION"] = _current_version_row(
         _spec(config), instance_type="F16"
     )
-    FlightRunner(config).submit(cursor, parsed_model(), COMPILED_CODE)
+    flight_runner(config).submit(cursor, parsed_model(), COMPILED_CODE)
     assert "instance_type := 'F32'" in cursor.sql_containing("MD_UPDATE_FLIGHT")[0]
 
 
@@ -415,7 +431,7 @@ def test_unchanged_settings_still_reuse_the_flight():
     )
     cursor = _runner_cursor(existing=EXISTING)
     cursor.responses["MD_GET_FLIGHT_VERSION"] = _current_version_row(_spec(config))
-    FlightRunner(config).submit(cursor, parsed_model(), COMPILED_CODE)
+    flight_runner(config).submit(cursor, parsed_model(), COMPILED_CODE)
     assert not cursor.sql_containing("MD_UPDATE_FLIGHT")
     assert cursor.sql_containing("MD_RUN_FLIGHT")
 
@@ -428,8 +444,10 @@ def test_version_comparison_ignores_fields_we_do_not_set():
 def test_a_short_version_row_is_not_treated_as_current():
     config = FlightConfig(instance_type="F32")
     cursor = _runner_cursor(existing=EXISTING)
-    cursor.responses["MD_GET_FLIGHT_VERSION"] = [(build_source(COMPILED_CODE),)]
-    FlightRunner(config).submit(cursor, parsed_model(), COMPILED_CODE)
+    cursor.responses["MD_GET_FLIGHT_VERSION"] = [
+        (build_source(COMPILED_CODE, database="db"),)
+    ]
+    flight_runner(config).submit(cursor, parsed_model(), COMPILED_CODE)
     assert cursor.sql_containing("MD_UPDATE_FLIGHT")
 
 

@@ -433,6 +433,62 @@ class TestUnattachedShareSources(UnattachedShares):
         self.assert_workspace_unchanged(admin_connection, unattached)
 
 
+@pytest.mark.flights
+class TestUnattachedSharesFromPythonModel(UnattachedShares):
+    """A Flight is a session of its own, and attaches what the workers attach."""
+
+    @pytest.fixture(scope="class")
+    def other_database(self, temporary_database, admin_connection):
+        # Not the profile database: the Flight only sees it once it attaches it.
+        with temporary_database() as name:
+            admin_connection.execute(
+                sql.SQL("create table {}.main.inputs as select id: 3").format(
+                    sql.Identifier(name)
+                )
+            )
+            yield name
+
+    @pytest.fixture(scope="class")
+    def project_config_update(self, shadowing, unattached, other_database):
+        return {
+            "vars": {
+                "shadowing": shadowing.name,
+                "unattached": unattached.name,
+                "other": other_database,
+            }
+        }
+
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {
+            "sources.yml": self.sources
+            + """
+  - name: other
+    database: "{{ var('other') }}"
+    schema: main
+    tables:
+      - name: inputs
+""",
+            "as_python.py": """
+def model(dbt, session):
+    dbt.config(materialized="table")
+    return (
+        dbt.source("shadowing", "inputs")
+        .union(dbt.source("unattached", "inputs"))
+        .union(dbt.source("other", "inputs"))
+    )
+""",
+        }
+
+    def test_flight_attaches_shares_and_databases_to_its_own_session(
+        self, project, unattached, admin_connection
+    ):
+        assert len(run_dbt(["run"])) == 1
+        # 1, not 100: the share, not the workspace database with its name.
+        self.assert_rows(project, "as_python", [1, 2, 3])
+        self.assert_workspace_unchanged(admin_connection, unattached)
+
+
 class TestUnattachedShareByName(UnattachedShares):
     @pytest.fixture(scope="class")
     def share(self, unattached):
