@@ -43,6 +43,10 @@ def assert_placement_error(code, output, key):
         ("table", "partition_by", "id"),
         ("table", "sorted_by", "id"),
         ("table", "sort_by", "id"),
+        ("materialized_view", "refresh", "keyed"),
+        ("materialized_view", "refresh_key", "id"),
+        ("materialized_view", "refresh_strategy", "delete+insert"),
+        ("materialized_view", "refresh_key_upstreams", ["orders"]),
     ],
 )
 def test_root_config_rejected_during_parse(config_project, materialization, key, value):
@@ -153,3 +157,35 @@ def test_partial_parse_rejects_new_root_config(config_project):
     )
     code, output = invoke_dbt(config_project, "parse", "--partial-parse")
     assert_placement_error(code, output, "partition_by")
+
+
+def test_materialized_view_meta_config_accepted(config_project):
+    code, output = invoke_dbt(
+        config_project,
+        "parse",
+        "--vars",
+        json.dumps(
+            {
+                "model_config": {
+                    "materialized": "materialized_view",
+                    "meta": {
+                        "refresh": "keyed",
+                        "refresh_key": "id",
+                        "refresh_strategy": "delete+insert",
+                    },
+                }
+            }
+        ),
+    )
+    assert code == 0, output
+
+
+def test_refresh_config_only_reserved_for_materialized_views(config_project):
+    # `refresh` is only an adapter setting for materialized_view models.
+    code, output = invoke_dbt(
+        config_project,
+        "parse",
+        "--vars",
+        json.dumps({"model_config": {"materialized": "table", "refresh": "full"}}),
+    )
+    assert code == 0, output

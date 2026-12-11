@@ -107,20 +107,33 @@ def materialize(df, con):
   );
 {% endmacro %}
 
+{#-- The type is in the statement, and DuckLake rejects CASCADE. A materialized_view's drop
+     (in materialized_view.sql) drops its triggers first, since they live on its upstreams. --#}
 {% macro motherduck__drop_relation(relation) -%}
   {% call statement('drop_relation', auto_begin=False) -%}
-    {% if adapter.is_ducklake(relation) %}
-      drop {{ relation.type }} if exists {{ relation }}
-    {% else %}
-      drop {{ relation.type }} if exists {{ relation }} cascade
-    {% endif %}
+    {{ get_drop_sql(relation) }}
   {%- endcall %}
 {% endmacro %}
 
+{% macro motherduck__drop_table(relation) -%}
+  drop table if exists {{ relation }}{% if not adapter.is_ducklake(relation) %} cascade{% endif %}
+{%- endmacro %}
+
+{% macro motherduck__drop_view(relation) -%}
+  drop view if exists {{ relation }}{% if not adapter.is_ducklake(relation) %} cascade{% endif %}
+{%- endmacro %}
+
+{#-- Renaming a materialized_view's table (to back it up) ends it: its triggers are named
+     for the old name and write into it, so they go first. --#}
 {% macro motherduck__rename_relation(from_relation, to_relation) -%}
   {% set target_name = adapter.quote_as_configured(to_relation.identifier, 'identifier') %}
+  {% set relation_type = to_relation.type %}
+  {% if from_relation.is_materialized_view %}
+    {% do motherduck__drop_mv_triggers(motherduck__get_mv_triggers_for(from_relation)) %}
+  {% endif %}
+  {% if relation_type == 'materialized_view' %}{% set relation_type = 'table' %}{% endif %}
   {% call statement('rename_relation') -%}
-    alter {{ to_relation.type }} {{ from_relation }} rename to {{ target_name }}
+    alter {{ relation_type }} {{ from_relation }} rename to {{ target_name }}
   {%- endcall %}
 {% endmacro %}
 
@@ -190,10 +203,15 @@ def materialize(df, con):
   {% call statement('list_relations_without_caching', fetch_result=True) -%}
     select
       database: '{{ schema_relation.database | replace("'", "''") }}',
-      name: table_name,
-      schema: schema_name,
+      name: __dbt_tables.table_name,
+      schema: __dbt_tables.schema_name,
+      {% if adapter.supports_triggers() -%}
+      type: case when {{ motherduck__mv_is_materialized_view_sql('__dbt_tables.database_name', '__dbt_tables.schema_name', '__dbt_tables.table_name') }}
+        then 'materialized_view' else 'table' end
+      {%- else -%}
       type: 'table'
-    from duckdb_tables()
+      {%- endif %}
+    from duckdb_tables() __dbt_tables
     where lower(schema_name) = '{{ schema_relation.schema | lower | replace("'", "''") }}'
       and lower(database_name) = '{{ schema_relation.database | lower | replace("'", "''") }}'
 
@@ -323,6 +341,39 @@ def materialize(df, con):
 
 {% macro motherduck__load_csv_rows(model, agate_table) %}
   {{ return(adapter.load_seed(this, agate_table, model['config'].get('quote_columns'))) }}
+{% endmacro %}
+
+{#-- A full-refresh seed drops and recreates its table, which would silently drop the
+     triggers of materialized views that read it. When there are such triggers, build the
+     new (empty) table beside it and let motherduck__mv_prepare_replace reload the existing
+     table in place: it keeps the table and its triggers, and the rows loaded next fire
+     them. --#}
+{% macro motherduck__reset_csv_table(model, full_refresh, old_relation, agate_table) %}
+  {% if not full_refresh or not (old_relation.is_table or old_relation.is_materialized_view) or not adapter.supports_triggers()
+        or not motherduck__get_mv_triggers_on(old_relation) %}
+    {{ return(default__reset_csv_table(model, full_refresh, old_relation, agate_table)) }}
+  {% endif %}
+
+  {% set intermediate_relation = make_intermediate_relation(old_relation) %}
+  {% do adapter.drop_relation(intermediate_relation) %}
+  {%- set column_override = model['config'].get('column_types', {}) -%}
+  {%- set quote_seed_column = model['config'].get('quote_columns', None) -%}
+  {% call statement('seed_columns') -%}
+    create table {{ intermediate_relation.render() }} (
+      {%- for col_name in agate_table.column_names -%}
+        {%- set inferred_type = adapter.convert_type(agate_table, loop.index0) -%}
+        {{ adapter.quote_seed_column(col_name | string, quote_seed_column) }} {{ column_override.get(col_name, inferred_type) }}
+        {%- if not loop.last -%}, {%- endif -%}
+      {%- endfor -%}
+    )
+  {%- endcall %}
+  {% set reloaded_in_place = motherduck__mv_prepare_replace(old_relation, intermediate_relation) %}
+  {% do adapter.drop_relation(intermediate_relation) %}
+  {% if reloaded_in_place %}
+    {{ return("delete from " ~ old_relation.render()) }}
+  {% endif %}
+  {#-- The columns were incompatible, and the views were detached --#}
+  {{ return(default__reset_csv_table(model, full_refresh, old_relation, agate_table)) }}
 {% endmacro %}
 
 {% macro motherduck__current_timestamp() -%}
