@@ -32,85 +32,34 @@
       changed; replace the view when its SQL, upstreams or columns changed.
 --#}
 
-{#-- Everything the view's triggers are generated from, and the version their names carry:
-     '<definition hash>-<settings hash>'. The definition is the model SQL and its upstreams
-     (and the trigger SQL format); the settings are refresh, refresh_key, refresh_strategy and
-     the keyed upstreams. Bump format_version when the generated trigger SQL changes, so
-     existing views are rebuilt. --#}
+{#-- A MotherDuckMaterializedViewConfig (adapters/motherduck/relation_configs/materialized_view.py):
+     the settings from config.meta, the model SQL, its upstreams and the keyed ones. Its version,
+     '<definition hash>-<settings hash>', goes in the trigger names. --#}
 {% macro motherduck__mv_desired_state(mv_relation, quiet=false) %}
   {% do adapter.require_triggers("The materialized_view materialization") %}
-  {%- set format_version = '1' -%}
-  {%- set refresh = motherduck__mv_refresh_mode() -%}
-  {%- set refresh_key = motherduck__mv_refresh_key(refresh) -%}
-  {%- set refresh_strategy = motherduck__mv_refresh_strategy() -%}
+  {%- set settings = api.Relation.materialized_view_settings(
+        motherduck__mv_config('refresh'), motherduck__mv_config('refresh_key'),
+        motherduck__mv_config('refresh_strategy'), motherduck__mv_config('refresh_key_upstreams')) -%}
   {%- set upstream_info = motherduck__mv_upstream_relations(model, mv_relation) -%}
-  {%- set upstreams = upstream_info['relations'] -%}
-  {%- set keyed_upstreams = motherduck__mv_keyed_upstreams(mv_relation, upstream_info, refresh, refresh_key, quiet) -%}
-  {%- set mv_sql = motherduck__mv_strip_sql(compiled_code) -%}
-  {%- set upstream_names = upstreams | map('string') | map('lower') | sort | join(',') -%}
-  {%- set definition_hash = local_md5(format_version ~ '|' ~ upstream_names ~ '|' ~ mv_sql)[:8] -%}
-  {%- set settings_hash = local_md5(refresh ~ '|' ~ refresh_strategy ~ '|' ~ refresh_key | join(',') ~ '|' ~ keyed_upstreams | map('lower') | sort | join(','))[:8] -%}
-  {{ return({
-    'refresh': refresh,
-    'refresh_key': refresh_key,
-    'refresh_strategy': refresh_strategy,
-    'upstreams': upstreams,
-    'keyed_upstreams': keyed_upstreams,
-    'sql': mv_sql,
-    'definition_hash': definition_hash,
-    'settings_hash': settings_hash,
-    'version': definition_hash ~ '-' ~ settings_hash,
-  }) }}
+  {%- set keyed_upstreams = motherduck__mv_keyed_upstreams(mv_relation, upstream_info, settings, quiet) -%}
+  {{ return(settings.with_definition(motherduck__mv_strip_sql(compiled_code), upstream_info['relations'], keyed_upstreams)) }}
 {% endmacro %}
 
-{#-- dbt's get_materialized_view_configuration_changes for a trigger-maintained view. Returns
-     none when the view is up to date, else {'requires_full_refresh': bool, 'reasons': [...]}.
-     The view needs replacing when the model SQL, its upstreams or its columns
-     changed, or an upstream lost its triggers; changed refresh settings only need new
-     triggers. --#}
+{#-- dbt's get_materialized_view_configuration_changes: none when the view is up to date,
+     else a MotherDuckMaterializedViewConfigChangeset. A changed model SQL, upstream set or
+     column list, or an upstream that lost its triggers, needs a rebuild; changed refresh
+     settings only need new triggers. --#}
 {% macro motherduck__get_materialized_view_configuration_changes(existing_relation, new_config) %}
   {% set state = motherduck__mv_desired_state(existing_relation.incorporate(type='table'), quiet=true) %}
-  {% set triggers = motherduck__get_mv_triggers_for(existing_relation) %}
-  {% set full_refresh_reasons = [] %}
-  {% set reasons = [] %}
-
-  {% set definitions = [] %}
-  {% set settings = [] %}
-  {% for t in triggers %}
-    {% set version = (t['version'] or '-').split('-') %}
-    {% do definitions.append(version[0]) %}
-    {% do settings.append(version[1] if version | length > 1 else '') %}
-  {% endfor %}
-  {% set watched = [] %}
-  {% for t in triggers %}{% do watched.append((t['schema_name'] ~ '.' ~ t['table_name']) | lower) %}{% endfor %}
-  {% set wanted = [] %}
-  {% for u in state['upstreams'] %}{% do wanted.append((u.schema ~ '.' ~ u.identifier) | lower) %}{% endfor %}
-  {% set watched = watched | unique | sort | list %}
-  {% set wanted = wanted | unique | sort | list %}
-
-  {% if definitions | unique | list != [state['definition_hash']] %}
-    {% do full_refresh_reasons.append('the model SQL or its upstreams changed') %}
-  {% elif watched != wanted %}
-    {% do full_refresh_reasons.append('some upstreams lost their triggers') %}
-  {% else %}
-    {% set old_columns = [] %}
-    {% set new_columns = [] %}
-    {% for c in adapter.get_columns_in_relation(existing_relation) %}{% do old_columns.append((c.name | lower, c.dtype | lower)) %}{% endfor %}
-    {% for c in motherduck__mv_query_columns(state['sql']) %}{% do new_columns.append((c['name'] | lower, c['dtype'] | lower)) %}{% endfor %}
-    {% if old_columns != new_columns %}
-      {% do full_refresh_reasons.append("the model's columns changed") %}
-    {% endif %}
+  {% set existing_columns = [] %}
+  {% for c in adapter.get_columns_in_relation(existing_relation) %}{% do existing_columns.append((c.name, c.dtype)) %}{% endfor %}
+  {% set new_columns = [] %}
+  {% for c in motherduck__mv_query_columns(state.sql) %}{% do new_columns.append((c['name'], c['dtype'])) %}{% endfor %}
+  {% set changes = state.changeset(motherduck__get_mv_triggers_for(existing_relation), existing_columns, new_columns) %}
+  {% if changes is not none %}
+    {#-- dbt's continue / fail messages don't say what changed --#}
+    {{ log("materialized_view " ~ existing_relation ~ ": " ~ changes.reasons | join('; '), info=True) }}
   {% endif %}
-
-  {% set expected = state['upstreams'] | length * motherduck__mv_trigger_events() | length * motherduck__mv_trigger_ops(state['refresh_strategy']) | length %}
-  {% if settings | unique | list != [state['settings_hash']] or triggers | length != expected %}
-    {% do reasons.append('its refresh settings changed') %}
-  {% endif %}
-
-  {% if not full_refresh_reasons and not reasons %}{{ return(none) }}{% endif %}
-  {% set changes = {'requires_full_refresh': full_refresh_reasons | length > 0, 'reasons': full_refresh_reasons + reasons} %}
-  {#-- dbt's continue / fail messages don't say what changed --#}
-  {{ log("materialized_view " ~ existing_relation ~ ": " ~ changes['reasons'] | join('; '), info=True) }}
   {{ return(changes) }}
 {% endmacro %}
 
@@ -136,10 +85,10 @@
   {%- if watchers -%}
     {%- do exceptions.raise_compiler_error("materialized_view " ~ target_relation ~ ": the materialized view(s) " ~ (watchers | map(attribute='mv_name') | unique | sort | join(', ')) ~ " read " ~ target_relation ~ ", and a materialized_view can't feed another (chaining isn't supported). Change those views first, or keep this model a table.") -%}
   {%- endif -%}
-  {%- do motherduck__mv_check_merge_conflicts(target_relation, state['upstreams'], state['refresh_strategy']) -%}
-  {%- set columns = motherduck__mv_query_columns(state['sql']) -%}
-  {%- do motherduck__mv_validate_refresh_key(target_relation, columns, state['refresh_key']) -%}
-  {{ create_table_as(False, target_relation, state['sql']) }};
+  {%- do motherduck__mv_check_merge_conflicts(target_relation, state.upstreams, state.refresh_strategy) -%}
+  {%- set columns = motherduck__mv_query_columns(state.sql) -%}
+  {%- do motherduck__mv_validate_refresh_key(target_relation, columns, state.refresh_key) -%}
+  {{ create_table_as(False, target_relation, state.sql) }};
   {%- for index_dict in config.get('indexes', []) %}
   {{ get_create_index_sql(target_relation, index_dict) }};
   {%- endfor %}
@@ -156,14 +105,14 @@
      otherwise its rows are current, so only the triggers are swapped for ones with the new
      settings. --#}
 {% macro motherduck__get_alter_materialized_view_as_sql(relation, configuration_changes, sql, existing_relation, backup_relation, intermediate_relation) %}
-  {% if configuration_changes['requires_full_refresh'] %}
+  {% if configuration_changes.requires_full_refresh %}
     {{ return(get_replace_sql(existing_relation, relation, sql)) }}
   {% endif %}
   {%- set target_relation = relation.incorporate(type='table') -%}
   {%- set state = motherduck__mv_desired_state(target_relation) -%}
-  {%- do motherduck__mv_check_merge_conflicts(target_relation, state['upstreams'], state['refresh_strategy']) -%}
+  {%- do motherduck__mv_check_merge_conflicts(target_relation, state.upstreams, state.refresh_strategy) -%}
   {%- set columns = adapter.get_columns_in_relation(target_relation) -%}
-  {%- do motherduck__mv_validate_refresh_key(target_relation, columns, state['refresh_key']) -%}
+  {%- do motherduck__mv_validate_refresh_key(target_relation, columns, state.refresh_key) -%}
   {{ return(motherduck__mv_drop_triggers_sql(motherduck__get_mv_triggers_for(target_relation)) ~ motherduck__mv_triggers_sql(target_relation, columns, state)) }}
 {% endmacro %}
 
@@ -177,17 +126,17 @@
      refresh MERGE that matches one row against two fails, and the failure would abort the
      upstream write that fired it, so a non-unique key fails the build instead. --#}
 {% macro motherduck__mv_triggers_sql(target_relation, columns, state) -%}
-  {%- if state['refresh_key'] %}
+  {%- if state.refresh_key %}
     {%- set quoted = [] -%}
-    {%- for key in state['refresh_key'] %}{%- do quoted.append(adapter.quote(key)) -%}{%- endfor %}
-select case when count(*) > 0 then error({{ motherduck__mv_sql_string("materialized_view " ~ target_relation ~ ": refresh_key (" ~ state['refresh_key'] | join(', ') ~ ") is not unique in the model's output") }}) end
+    {%- for key in state.refresh_key %}{%- do quoted.append(adapter.quote(key)) -%}{%- endfor %}
+select case when count(*) > 0 then error({{ motherduck__mv_sql_string("materialized_view " ~ target_relation ~ ": refresh_key (" ~ state.refresh_key | join(', ') ~ ") is not unique in the model's output") }}) end
 from (select 1 from {{ target_relation }} group by {{ quoted | join(', ') }} having count(*) > 1);
   {%- endif %}
-  {%- for upstream in state['upstreams'] %}
-    {%- set keyed = upstream.render() in state['keyed_upstreams'] -%}
+  {%- for upstream in state.upstreams %}
+    {%- set keyed = upstream.render() in state.keyed_upstreams -%}
     {%- for event in motherduck__mv_trigger_events() %}
-      {%- for op in motherduck__mv_trigger_ops(state['refresh_strategy']) %}
-{{ motherduck__mv_create_trigger_sql(target_relation, upstream, event, op, state['sql'], columns, state['refresh_key'], keyed, state['version']) }};
+      {%- for op in motherduck__mv_trigger_ops(state.refresh_strategy) %}
+{{ motherduck__mv_create_trigger_sql(target_relation, upstream, event, op, state.sql, columns, state.refresh_key, keyed, state.version) }};
       {%- endfor %}
     {%- endfor %}
   {%- endfor %}
@@ -197,24 +146,6 @@ from (select 1 from {{ target_relation }} group by {{ quoted | join(', ') }} hav
 {#-- ---------------------------------------------------------------------------------
      Config
 --------------------------------------------------------------------------------- --#}
-
-{% macro motherduck__mv_refresh_mode() %}
-  {%- set refresh = (motherduck__mv_config('refresh') or 'full') | lower -%}
-  {% if refresh not in ['full', 'keyed'] %}
-    {% do exceptions.raise_compiler_error("materialized_view: refresh must be 'full' or 'keyed', got '" ~ refresh ~ "'") %}
-  {% endif %}
-  {{ return(refresh) }}
-{% endmacro %}
-
-{% macro motherduck__mv_refresh_strategy() %}
-  {#-- merge would break shared upstreams on DuckDB 2.0.x (see below) --#}
-  {%- set default = 'delete+insert' -%}
-  {%- set strategy = (motherduck__mv_config('refresh_strategy') or default) | lower -%}
-  {% if strategy not in ['merge', 'delete+insert'] %}
-    {% do exceptions.raise_compiler_error("materialized_view: refresh_strategy must be 'merge' or 'delete+insert', got '" ~ strategy ~ "'") %}
-  {% endif %}
-  {{ return(strategy) }}
-{% endmacro %}
 
 {#-- DuckDB 2.0.x fails every write to a table with two same-event MERGE triggers (fixed in
      2.1). dbt doesn't detect the DuckDB version, so it always refuses a second merge view on
@@ -247,21 +178,6 @@ from (select 1 from {{ target_relation }} group by {{ quoted | join(', ') }} hav
   {% endfor %}
 {% endmacro %}
 
-{% macro motherduck__mv_refresh_key(refresh) %}
-  {%- set raw = motherduck__mv_config('refresh_key') -%}
-  {%- if raw is none or raw == [] or raw == '' -%}
-    {%- set keys = [] -%}
-  {%- elif raw is string -%}
-    {%- set keys = [raw] -%}
-  {%- else -%}
-    {%- set keys = raw | list -%}
-  {%- endif -%}
-  {% if refresh == 'keyed' and keys | length == 0 %}
-    {% do exceptions.raise_compiler_error("materialized_view: refresh='keyed' needs refresh_key, the column(s) that identify a row of the model") %}
-  {% endif %}
-  {{ return(keys) }}
-{% endmacro %}
-
 {% macro motherduck__mv_validate_refresh_key(relation, columns, refresh_key) %}
   {%- set names = columns | map(attribute='name') | map('lower') | list -%}
   {% for key in refresh_key %}
@@ -278,9 +194,10 @@ from (select 1 from {{ target_relation }} group by {{ quoted | join(', ') }} hav
 {% endmacro %}
 
 {#-- The rendered upstream relations that get keyed triggers. --#}
-{% macro motherduck__mv_keyed_upstreams(mv_relation, upstream_info, refresh, refresh_key, quiet=false) %}
-  {% if refresh != 'keyed' %}{{ return([]) }}{% endif %}
-  {% set chosen = motherduck__mv_config('refresh_key_upstreams') %}
+{% macro motherduck__mv_keyed_upstreams(mv_relation, upstream_info, settings, quiet=false) %}
+  {% if not settings.is_keyed %}{{ return([]) }}{% endif %}
+  {% set refresh_key = settings.refresh_key %}
+  {% set chosen = settings.refresh_key_upstreams %}
   {% set keyed = [] %}
   {% if chosen is none %}
     {% for upstream in upstream_info['relations'] %}
@@ -296,7 +213,7 @@ from (select 1 from {{ target_relation }} group by {{ quoted | join(', ') }} hav
     {{ return(keyed) }}
   {% endif %}
 
-  {% set names = [chosen] if chosen is string else chosen | list %}
+  {% set names = chosen | list %}
   {% for name in names %}
     {% set matches = [] %}
     {% for upstream in upstream_info['relations'] %}
@@ -395,10 +312,6 @@ from (select 1 from {{ target_relation }} group by {{ quoted | join(', ') }} hav
 
 {% macro motherduck__mv_encode_name_part(part) %}
   {{ return(part | replace('%', '%25') | replace(':', '%3A')) }}
-{% endmacro %}
-
-{% macro motherduck__mv_decode_name_part(part) %}
-  {{ return(part | replace('%3A', ':') | replace('%25', '%')) }}
 {% endmacro %}
 
 {#-- 'dbt_mv:<schema>:<identifier>:'. The encoded parts hold no ':', so the prefix of one view
@@ -622,22 +535,13 @@ when not matched and __dbt_src.__dbt_mv_present then insert ({{ all_cols | join(
   {% set table = load_result('get_mv_triggers').table %}
   {% set rows = [] %}
   {% for row in table %}
-    {% set parts = row['trigger_name'].split(':') %}
     {% set item = {} %}
     {% for name in table.column_names %}{% do item.update({name: row[name]}) %}{% endfor %}
-    {#-- Names from before the version field have 5 parts; their version is none --#}
-    {% if parts | length in (5, 6) and parts[0] == 'dbt_mv' %}
-      {% set mv_schema = motherduck__mv_decode_name_part(parts[1]) %}
-      {% set mv_identifier = motherduck__mv_decode_name_part(parts[2]) %}
-      {% do item.update({
-        'prefix': parts[:3] | join(':') ~ ':',
-        'mv_schema': mv_schema,
-        'mv_identifier': mv_identifier,
-        'mv_name': mv_schema ~ '.' ~ mv_identifier,
-        'event': parts[3],
-        'op': parts[4],
-        'version': parts[5] if parts | length == 6 else none,
-      }) %}
+    {#-- Names from before the version field have no version --#}
+    {% set parsed = api.Relation.parse_mv_trigger_name(row['trigger_name']) %}
+    {% if parsed %}
+      {% do item.update({'prefix': parsed.prefix, 'mv_schema': parsed.mv_schema, 'mv_identifier': parsed.mv_identifier,
+                         'mv_name': parsed.mv_name, 'event': parsed.event, 'op': parsed.op, 'version': parsed.version}) %}
     {% else %}
       {% do item.update({'prefix': none, 'mv_schema': none, 'mv_identifier': none, 'mv_name': row['trigger_name'], 'event': none, 'op': none, 'version': none}) %}
     {% endif %}

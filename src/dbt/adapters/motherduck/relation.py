@@ -2,10 +2,16 @@
 # dbt/adapters/duckdb/relation.py and utils.py (source configuration).
 from dataclasses import dataclass
 from string import Template
+from typing import Any
 
 from dbt.adapters.base.relation import BaseRelation
 from dbt.exceptions import ParsingError
 from dbt_common.exceptions import DbtRuntimeError
+
+from .relation_configs import (
+    MaterializedViewTrigger,
+    MotherDuckMaterializedViewSettings,
+)
 
 
 @dataclass(frozen=True, eq=False, repr=False)
@@ -91,6 +97,25 @@ class MotherDuckRelation(BaseRelation):
                     location = f"'{location}'"
                 kwargs["external"] = location
         return super().create_from(quoting, relation_config, **kwargs)
+
+    @classmethod
+    def materialized_view_settings(
+        cls,
+        refresh: Any = None,
+        refresh_key: Any = None,
+        refresh_strategy: Any = None,
+        refresh_key_upstreams: Any = None,
+    ) -> MotherDuckMaterializedViewSettings:
+        return MotherDuckMaterializedViewSettings.parse(
+            refresh=refresh,
+            refresh_key=refresh_key,
+            refresh_strategy=refresh_strategy,
+            refresh_key_upstreams=refresh_key_upstreams,
+        )
+
+    @classmethod
+    def parse_mv_trigger_name(cls, trigger_name: str) -> MaterializedViewTrigger | None:
+        return MaterializedViewTrigger.parse(trigger_name)
 
     def render(self):
         return self.external if self.external else super().render()
