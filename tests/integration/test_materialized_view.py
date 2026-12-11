@@ -1,9 +1,9 @@
 """The trigger-maintained materialized_view materialization.
 
 Ported from dbt-duckdb (duckdb/dbt-duckdb#974), with the settings under config.meta.
-MotherDuck runs DuckDB 2.0, which has CREATE TRIGGER, but still rejects it. Every class
-that needs triggers probes for them and skips until MotherDuck enables them;
-TestMaterializedViewTriggersRejected checks the failure in the meantime.
+Native MotherDuck databases accept CREATE TRIGGER; DuckLake databases still reject it.
+Every class that needs triggers probes for them and skips where they're rejected;
+TestMaterializedViewTriggersRejected checks the failure there.
 """
 
 import pytest
@@ -28,8 +28,8 @@ def triggers_supported(project):
             f"for each statement insert into {s}.__dbt_mv_probe_log values (1)"
         )
     except Exception as err:
-        # MotherDuck answered "Triggers are not yet supported"; since December 2026 it gets
-        # further and fails to bind the trigger ('Catalog "..." does not exist').
+        # DuckLake rejects it, with "Triggers are not yet supported" or a binder error
+        # ('Catalog "..." does not exist'), depending on the MotherDuck release
         return False, str(err)
     finally:
         # DuckLake rejects DROP ... CASCADE, so drop the trigger first
@@ -564,7 +564,8 @@ class TestMaterializedViewUpstreamErrors:
 class TestMaterializedViewConcurrentMergeViews:
     """Four merge views on one upstream, built by one run with 4 threads. The builds
     can't see each other's uncommitted triggers, so they coordinate through the
-    adapter: exactly one keeps the upstream and the others fail before building anything."""
+    adapter (or see the winner's committed triggers): exactly one keeps the upstream
+    and the others fail before building anything."""
 
     @pytest.fixture(scope="class")
     def models(self):
@@ -588,7 +589,9 @@ class TestMaterializedViewConcurrentMergeViews:
         failed = [r for r in results if r.status == "error"]
         assert len(failed) == 3
         for r in failed:
-            assert "being built by this dbt run" in r.message
+            # A build that starts after the winner commits finds its triggers instead of
+            # its claim, so "being built by this dbt run" isn't always in the message
+            assert "can't share upstream" in r.message
             assert attached[0] in r.message
         s = project.test_schema
         project.run_sql(f"insert into {s}.orders values (99, 1, 1)")

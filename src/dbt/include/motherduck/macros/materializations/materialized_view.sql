@@ -4,8 +4,8 @@
      settings; DuckLake layout comes from motherduck__get_partitioned_by / _sorted_by;
      on_schema_change='sync_all_columns' is handled by motherduck__mv_prepare_schema_sync.
 
-  Requires a MotherDuck release that enables triggers: MotherDuck runs DuckDB 2.0.1 but
-  still rejects CREATE TRIGGER.
+  Needs triggers: native MotherDuck databases accept CREATE TRIGGER; DuckLake databases
+  still reject it.
 
   materialized_view: a table kept current by AFTER ... FOR EACH STATEMENT triggers on each
   upstream table, which refresh it inside the writing transaction. Config is in the README.

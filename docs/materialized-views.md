@@ -1,7 +1,7 @@
 # Materialized views
 
 > [!WARNING]
-> **Not usable on MotherDuck yet.** This materialization relies on DuckDB triggers. MotherDuck runs DuckDB 2.0.1, which has `CREATE TRIGGER`, but MotherDuck still rejects it, for both native and DuckLake databases (as of December 2026 with a binder error such as `Catalog "..." does not exist`; earlier with `Triggers are not yet supported in MotherDuck databases`). Until MotherDuck enables triggers, building a `materialized_view` model fails at the first `CREATE TRIGGER`, and nothing else changes for other models.
+> **Native MotherDuck databases only.** This materialization relies on DuckDB triggers. Native MotherDuck databases accept `CREATE TRIGGER` as of December 2026. DuckLake databases still reject it, so a `materialized_view` model in a DuckLake database fails at its first `CREATE TRIGGER` and rolls back; other models are unaffected.
 
 The `materialized_view` materialization builds a table from the model's SQL, then uses DuckDB [triggers](https://duckdb.org/docs/stable/sql/statements/create_trigger) to keep it current. dbt creates `AFTER INSERT | UPDATE | DELETE ... FOR EACH STATEMENT` triggers on every table the model reads through `ref()` or `source()`, including tables reached through ephemeral models.
 
