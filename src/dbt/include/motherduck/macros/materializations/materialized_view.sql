@@ -427,7 +427,7 @@ merge into {{ mv_relation.render() }} as __dbt_mv
 using (
   select {% for k in quoted_keys %}__dbt_keys.{{ k }} as __dbt_key_{{ loop.index }}, {% endfor %}__dbt_q.*
   from (
-    {% for source in sources %}select {{ quoted_keys | join(', ') }} from {{ source }}{% if not loop.last %} union {% endif %}{% endfor %}
+    select distinct * from ({{ motherduck__mv_touched_keys_sql(quoted_keys, sources) }})
   ) as __dbt_keys
   left join (
     select *, true as __dbt_mv_present from (
