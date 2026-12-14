@@ -56,3 +56,8 @@ without changing it.
 
 Maintainers may apply the `skip:changelog-check` label to changes that do not
 need release notes, such as documentation-only or CI-only pull requests.
+
+## How to release
+- Run the `release-prepare` workflow with the tag to release.
+- It will open a new PR that runs CI on the release candidate.
+- Merging that PR triggers the release.
