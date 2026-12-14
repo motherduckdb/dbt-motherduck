@@ -1,0 +1,3 @@
+kind: Fixes
+body: 'Fix a rare crash when cancelling a run (Ctrl-C) while queries are in progress'
+time: 2026-12-07T14:15:00+01:00

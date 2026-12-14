@@ -678,14 +678,14 @@ def test_query_failure_rolls_back_and_reuses_connection(connection_adapter, auto
 
 
 @pytest.mark.parametrize("error_type", [RuntimeError, psycopg.OperationalError])
-def test_cancel_open_continues_after_connection_close_failure(
+def test_cancel_open_continues_after_interrupt_failure(
     connection_adapter, monkeypatch, error_type
 ):
     connections = Queue()
     proceed = Event()
     attempted_handles = []
     token = "synthetic-sensitive-token"
-    original_close = psycopg.Connection.close
+    original_fileno = psycopg.Connection.fileno
     cancellation_events = EventCatcher(AdapterEventInfo)
     event_manager = get_event_manager()
 
@@ -700,11 +700,11 @@ def test_cancel_open_continues_after_connection_close_failure(
                 connection_adapter.execute("SELECT 42", fetch=True)
         assert handle.closed
 
-    def close(handle, *args, **kwargs):
+    def fileno(handle):
         attempted_handles.append(handle)
         if handle is failed_connection.handle:
-            raise error_type(f"intentional close failure containing {token}")
-        return original_close(handle, *args, **kwargs)
+            raise error_type(f"intentional interrupt failure containing {token}")
+        return original_fileno(handle)
 
     with connection_adapter.connection_named("multi_cancel_observer"):
         connection_adapter.execute("SELECT 1")
@@ -722,7 +722,7 @@ def test_cancel_open_continues_after_connection_close_failure(
                     # Both sessions are already open; never put a real token in the injected error.
                     credentials.token = token
                     with monkeypatch.context() as patch:
-                        patch.setattr(psycopg.Connection, "close", close)
+                        patch.setattr(psycopg.Connection, "fileno", fileno)
                         patch.setattr(
                             event_manager, "require_warn_or_error_handling", True
                         )
@@ -738,10 +738,14 @@ def test_cancel_open_continues_after_connection_close_failure(
                     failed_connection.handle,
                     other_connection.handle,
                 }
+                # Only the owning thread may close a handle: closing it from here
+                # could free it under a worker that is still using it.
+                assert not failed_connection.handle.closed
+                assert not other_connection.handle.closed
                 failure_event = next(
                     event
                     for event in cancellation_events.caught_events
-                    if "intentional close failure" in event.info.msg
+                    if "intentional interrupt failure" in event.info.msg
                 )
                 assert "worker_0" in failure_event.info.msg
                 assert "[REDACTED]" in failure_event.info.msg
@@ -760,8 +764,8 @@ def test_cancel_open_continues_after_connection_close_failure(
 @pytest.mark.parametrize(
     "operation, position",
     [
-        ("close", "single"),
-        ("close", "middle"),
+        ("cancel", "single"),
+        ("cancel", "middle"),
         ("disconnect", "single"),
         ("disconnect", "middle"),
     ],
@@ -794,7 +798,7 @@ def test_interrupted_queries_rollback_and_reconnect(
             except DbtDatabaseError as exc:
                 assert re.search(message, str(exc)), str(exc)
             else:
-                pytest.fail("Disconnected query unexpectedly succeeded")
+                pytest.fail("Interrupted query unexpectedly succeeded")
             assert handle.closed
             assert not connection.transaction_open
             assert connection.state == ConnectionState.CLOSED
@@ -819,7 +823,7 @@ def test_interrupted_queries_rollback_and_reconnect(
                 handle = connection.handle
                 try:
                     _wait_for_active(handle, future)
-                    if operation == "close":
+                    if operation == "cancel":
                         connection_adapter.connections.cancel(connection)
                     else:
                         query_socket.shutdown(SHUT_RDWR)
