@@ -1080,3 +1080,47 @@ class TestMaterializedViewWatchedTableCantBecomeOne(BaseMaterializedView):
         assert catalog_type(project, "customers") == "BASE TABLE"
         project.run_sql(f"insert into {s}.orders values (50, 1, 1)")
         assert_mv_current(project, "order_totals", ORDER_TOTALS_FULL_QUERY)
+
+
+# ---------------------------------------------------------------------------------------
+# Projects without materialized views
+# ---------------------------------------------------------------------------------------
+
+plain_incremental_sql = """
+{{ config(materialized='incremental', unique_key='customer_id') }}
+select * from {{ ref('customers') }}
+"""
+
+
+@pytest.mark.usefixtures("requires_triggers")
+class TestMaterializedViewLookupsSkippedWithoutViews:
+    """With no dbt_mv triggers, each run checks duckdb_triggers() once and the table,
+    incremental, seed and catalog paths skip their per-relation lookups."""
+
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {"customers.sql": customers_sql, "inc.sql": plain_incremental_sql}
+
+    @pytest.fixture(scope="class")
+    def seeds(self):
+        return {"seed_rows.csv": "id,name\n1,a\n2,b\n"}
+
+    def test_one_lookup_per_run(self, project):
+        # duckdb_triggers() sees every attached database, so another run's views count
+        others = project.run_sql(
+            "select count(*) from duckdb_triggers() "
+            "where starts_with(trigger_name, 'dbt_mv')",
+            fetch="one",
+        )[0]
+        if others:
+            pytest.skip("another database has materialized_view triggers")
+        for args in (
+            ["seed"],
+            ["run"],
+            ["run"],
+            ["seed", "--full-refresh"],
+            ["run", "--full-refresh"],
+            ["docs", "generate"],
+        ):
+            _, log = run_dbt_and_capture(["--debug", *args])
+            assert log.count("duckdb_triggers()") == 1, args

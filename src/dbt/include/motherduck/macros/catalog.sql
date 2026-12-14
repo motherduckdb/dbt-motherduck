@@ -42,7 +42,7 @@
             table_database: t.database_name,
             table_schema: t.schema_name,
             table_name: t.table_name,
-            {% if adapter.supports_triggers() -%}
+            {% if adapter.mv_triggers_may_exist() -%}
             table_type: case when {{ motherduck__mv_is_materialized_view_sql('t.database_name', 't.schema_name', 't.table_name') }}
               then 'MATERIALIZED VIEW' else 'BASE TABLE' end,
             {%- else -%}

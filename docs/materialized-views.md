@@ -63,6 +63,8 @@ SQL that renders differently on every run, such as `{{ invocation_id }}`, `{{ ru
 
 Switching the model to another materialization, or dropping it through dbt, drops its triggers too.
 
+Each dbt invocation checks `duckdb_triggers()` once for any `dbt_mv` trigger. When there are none and the run creates none, dbt skips every other trigger lookup, so projects without materialized views don't pay for them.
+
 To drop a view's table by hand, drop its triggers first, or use `DROP TABLE ... CASCADE`.
 
 ## Limitations

@@ -205,7 +205,7 @@ def materialize(df, con):
       database: '{{ schema_relation.database | replace("'", "''") }}',
       name: __dbt_tables.table_name,
       schema: __dbt_tables.schema_name,
-      {% if adapter.supports_triggers() -%}
+      {% if adapter.mv_triggers_may_exist() -%}
       type: case when {{ motherduck__mv_is_materialized_view_sql('__dbt_tables.database_name', '__dbt_tables.schema_name', '__dbt_tables.table_name') }}
         then 'materialized_view' else 'table' end
       {%- else -%}
@@ -350,7 +350,7 @@ def materialize(df, con):
      table in place: it keeps the table and its triggers, and the rows loaded next fire
      them. --#}
 {% macro motherduck__reset_csv_table(model, full_refresh, old_relation, agate_table) %}
-  {% if not full_refresh or not (old_relation.is_table or old_relation.is_materialized_view) or not adapter.supports_triggers()
+  {% if not full_refresh or not (old_relation.is_table or old_relation.is_materialized_view) or not adapter.mv_triggers_may_exist()
         or not motherduck__get_mv_triggers_on(old_relation) %}
     {{ return(default__reset_csv_table(model, full_refresh, old_relation, agate_table)) }}
   {% endif %}
