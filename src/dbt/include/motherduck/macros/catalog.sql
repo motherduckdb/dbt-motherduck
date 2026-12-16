@@ -45,7 +45,7 @@
             table_type: 'BASE TABLE',
             table_comment: t.comment
         from duckdb_tables() t
-        where upper(t.database_name) = upper('{{ information_schema.database | replace("'", "''") }}')
+        where lower(t.database_name) = lower('{{ information_schema.database | replace("'", "''") }}')
 
         union all
 
@@ -56,7 +56,7 @@
             table_type: 'VIEW',
             table_comment: v.comment
         from duckdb_views() v
-        where upper(v.database_name) = upper('{{ information_schema.database | replace("'", "''") }}')
+        where lower(v.database_name) = lower('{{ information_schema.database | replace("'", "''") }}')
     ) catalog_tables
 {%- endmacro %}
 
@@ -74,7 +74,7 @@
             column_type: c.data_type,
             column_comment: c.comment
         from duckdb_columns() c
-        where upper(c.database_name) = upper('{{ information_schema.database | replace("'", "''") }}')
+        where lower(c.database_name) = lower('{{ information_schema.database | replace("'", "''") }}')
     ) catalog_columns
 {%- endmacro %}
 
@@ -103,7 +103,7 @@
     {% else %}
         where (
             {%- for schema in schemas -%}
-                upper(table_schema) = upper('{{ schema | replace("'", "''") }}'){% if not loop.last %} or {% endif %}
+                lower(table_schema) = lower('{{ schema | replace("'", "''") }}'){% if not loop.last %} or {% endif %}
             {%- endfor -%}
         )
     {% endif %}
@@ -123,9 +123,9 @@
                 {% endif %}
 
                 (
-                    upper(table_schema) = upper('{{ relation.schema | replace("'", "''") }}')
+                    lower(table_schema) = lower('{{ relation.schema | replace("'", "''") }}')
                     {%- if relation.identifier %}
-                    and upper(table_name) = upper('{{ relation.identifier | replace("'", "''") }}')
+                    and lower(table_name) = lower('{{ relation.identifier | replace("'", "''") }}')
                     {%- endif %}
                 ){% if not loop.last %} or {% endif %}
             {%- endfor -%}

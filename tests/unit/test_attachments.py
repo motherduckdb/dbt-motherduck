@@ -230,6 +230,18 @@ def test_share_urls_are_normalized_to_one_path_per_share():
     ) == ("db", f"_share/hatchery-data/{share_id}", SHARE)
 
 
+def test_database_names_compare_like_dbt_core_compares_them():
+    # straße and strasse are different databases, Other and other are the same
+    assert databases_in_project(
+        [], ["Straße", "strasse", "STRAßE", "Other", "other"]
+    ) == (
+        "db",
+        "Other",
+        "strasse",
+        "Straße",
+    )
+
+
 def test_share_url_as_a_node_database_says_what_to_do():
     from dbt_common.exceptions import DbtRuntimeError
 

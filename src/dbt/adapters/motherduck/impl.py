@@ -338,13 +338,13 @@ class MotherDuckAdapter(SQLAdapter):
     def _get_databases_attached(self) -> list[str]:
         """The needed databases that this thread's session could attach."""
         _, table = self.execute("select alias from md_attached_databases()", fetch=True)
-        attached = {row[0].casefold() for row in table.rows}
+        attached = {row[0].lower() for row in table.rows}
         # important the order is the same as in _get_databases_in_project,
         # if the order is not deterministic it would bump the flight version
         return [
             database
             for database in self._get_databases_in_project()
-            if AttachTarget.parse(database).name.casefold() in attached
+            if AttachTarget.parse(database).name.lower() in attached
         ]
 
     def _get_flight_runner(self) -> FlightRunner:
@@ -411,12 +411,12 @@ class MotherDuckAdapter(SQLAdapter):
                         continue
                 if node.database:
                     self._reject_share_url(node.database, node.unique_id)
-                    databases.setdefault(node.database.casefold(), node.database)
+                    databases.setdefault(node.database.lower(), node.database)
                 for field in ("defer_relation", "defer_function"):
                     deferred = getattr(node, field, None)
                     if deferred is not None and deferred.database:
                         self._reject_share_url(deferred.database, node.unique_id)
                         databases.setdefault(
-                            deferred.database.casefold(), deferred.database
+                            deferred.database.lower(), deferred.database
                         )
         return tuple(databases[key] for key in sorted(databases))

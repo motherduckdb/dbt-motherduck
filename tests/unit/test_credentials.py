@@ -162,6 +162,22 @@ def test_invalid_credentials(changes):
         MotherDuckCredentials(**(values | changes))
 
 
+def test_share_name_compares_like_dbt_core_compares_database_names():
+    values = {"host": "example.com", "token": "secret", "schema": "main"}
+    # straße and strasse are different databases
+    MotherDuckCredentials(
+        **values,
+        database="strasse",
+        attach_databases=[f"md:_share/straße/{SHARE_ID}", "Strasse"],
+    )
+    with pytest.raises(DbtRuntimeError):
+        MotherDuckCredentials(
+            **values,
+            database="STRAßE",
+            attach_databases=[f"md:_share/straße/{SHARE_ID}"],
+        )
+
+
 @pytest.mark.parametrize("missing", ["host", "token", "database", "schema"])
 def test_required_credentials(cli_project, missing):
     profiles_file = cli_project / "profiles.yml"
