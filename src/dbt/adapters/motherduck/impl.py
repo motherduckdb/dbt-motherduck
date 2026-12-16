@@ -26,7 +26,11 @@ from sqlparse import lexer
 
 from dbt.adapters.motherduck.column import MotherDuckColumn
 from dbt.adapters.motherduck.config import MotherDuckConfig, MotherDuckIndexConfig
-from dbt.adapters.motherduck.connections import MotherDuckConnectionManager
+from dbt.adapters.motherduck.connections import (
+    AttachTarget,
+    MotherDuckConnectionManager,
+    missing_db_error_hint,
+)
 from dbt.adapters.motherduck.credentials import (
     FlightConfig,
     looks_like_share_url,
@@ -71,7 +75,7 @@ class MotherDuckAdapter(SQLAdapter):
     def __init__(self, config, mp_context):
         super().__init__(config, mp_context)
         # the ConnectionManager uses this callback to ask for a list of databases to attach
-        self.connections.databases_needed_callback = self._get_databases_needed
+        self.connections.databases_in_project_callback = self._get_databases_in_project
         self._ducklake_cache: dict[str, bool] = {}
         self._ducklake_cache_lock = Lock()
         self._warnings = set()
@@ -127,6 +131,11 @@ class MotherDuckAdapter(SQLAdapter):
                 AdapterLogger("MotherDuck").warning(
                     f"Could not clean up temporary table {context}: {exc}. "
                 )
+
+    @available
+    def missing_target_database_hint(self, database):
+        """For macros that write to a database the session could not attach."""
+        return missing_db_error_hint(database, readable_as_share=False)
 
     @available
     def commit_if_has_connection(self):
@@ -323,8 +332,20 @@ class MotherDuckAdapter(SQLAdapter):
             FlightSqlCursor(self.connections),
             self._with_flight_name(parsed_model),
             compiled_code,
-            databases=list(self._get_databases_needed()),
+            databases=self._get_databases_attached(),
         )
+
+    def _get_databases_attached(self) -> list[str]:
+        """The needed databases that this thread's session could attach."""
+        _, table = self.execute("select alias from md_attached_databases()", fetch=True)
+        attached = {row[0].casefold() for row in table.rows}
+        # important the order is the same as in _get_databases_in_project,
+        # if the order is not deterministic it would bump the flight version
+        return [
+            database
+            for database in self._get_databases_in_project()
+            if AttachTarget.parse(database).name.casefold() in attached
+        ]
 
     def _get_flight_runner(self) -> FlightRunner:
         with self._flight_runner_lock:
@@ -372,14 +393,11 @@ class MotherDuckAdapter(SQLAdapter):
             f"database to the share name{hint} instead"
         )
 
-    def _get_databases_needed(self):
-        """What every session attaches: database names, and `_share/...` paths for shares."""
-        credentials = self.config.credentials
-        databases = {
-            name.casefold(): name
-            for name in (credentials.database, *credentials.attach_databases)
-            if not looks_like_share_url(name)
-        }
+    def _get_databases_in_project(self):
+        """What every session tries to attach: database names, and `_share/...` paths for shares."""
+        # A share declared in the profile is attached by its URL and owns its name
+        # for the run, whatever that name resolves to in the workspace.
+        databases = self.config.credentials.declared_databases()
         manifest = self.get_macro_resolver()
         for collection in ("nodes", "sources", "functions"):
             for node in getattr(manifest, collection, {}).values():
@@ -401,10 +419,4 @@ class MotherDuckAdapter(SQLAdapter):
                         databases.setdefault(
                             deferred.database.casefold(), deferred.database
                         )
-        # A share declared in the profile is attached by its URL and owns its name
-        # for the run, whatever that name resolves to in the workspace.
-        for share in map(parse_share_url, credentials.attach_databases):
-            if share is not None:
-                name, path = share
-                databases[name.casefold()] = path
         return tuple(databases[key] for key in sorted(databases))

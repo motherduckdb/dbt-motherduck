@@ -253,6 +253,18 @@ class MotherDuckCredentials(Credentials):
         elif self.flights is not None and not isinstance(self.flights, FlightConfig):
             raise DbtRuntimeError("flights must be a mapping of Flight settings")
 
+    def declared_databases(self) -> dict[str, str]:
+        """The databases included in the profile: target and `attached_databases`.
+
+        Each value is what ATTACH takes after `md:`: the database name, or the
+        `_share/<name>/<id>` path of a share, which is keyed by its share name.
+        """
+        declared = {}
+        for entry in (self.database, *self.attach_databases):
+            name, target = parse_share_url(entry) or (entry, entry)
+            declared[name.casefold()] = target
+        return declared
+
     def connection_info(self, *, with_aliases: bool = False):
         # Feeds `dbt debug` and the `target` Jinja variable.
         for key, value in super().connection_info(with_aliases=with_aliases):

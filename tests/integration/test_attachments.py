@@ -305,6 +305,61 @@ select id: id + 1 from {{ ref('upstream') }}
             assert state_database in attached
 
 
+class TestDatabaseThatCannotBeAttached:
+    """One project can run as several users, each with access to some databases.
+
+    MotherDuck reports a database the user cannot access like one that does not exist.
+    """
+
+    @pytest.fixture(scope="class")
+    def missing_database(self):
+        return "dbt_motherduck_missing_" + uuid4().hex
+
+    @pytest.fixture(scope="class")
+    def project_config_update(self, missing_database):
+        return {"vars": {"missing_database": missing_database}}
+
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {
+            "sources.yml": """
+version: 2
+sources:
+  - name: remote
+    database: "{{ var('missing_database') }}"
+    schema: main
+    tables:
+      - name: inputs
+""",
+            "local.sql": "{{ config(materialized='table') }}\nselect id: 1",
+            "reads_missing.sql": """
+{{ config(materialized='table') }}
+select * from {{ source('remote', 'inputs') }}
+""",
+            "writes_missing.sql": """
+{{ config(materialized='table', database=var('missing_database')) }}
+select id: 1
+""",
+        }
+
+    def test_only_the_nodes_that_use_it_fail(self, project, missing_database):
+        assert len(run_dbt(["build", "--select", "local"])) == 1
+        results = run_dbt(["run", "--exclude", "writes_missing"], expect_pass=False)
+        statuses = {result.node.name: result.status for result in results}
+        assert statuses == {"local": "success", "reads_missing": "error"}
+        message = next(r.message for r in results if r.node.name == "reads_missing")
+        assert f"{missing_database}.main" in message
+        run_dbt(["docs", "generate", "--select", "local"])
+
+    def test_writing_to_it_says_it_is_not_attached(self, project, missing_database):
+        with pytest.raises(Exception) as error:
+            run_dbt(["run", "--select", "writes_missing"])
+        assert f"dbt could not attach the database '{missing_database}'" in str(
+            error.value
+        )
+        assert "Nested schemas" not in str(error.value)
+
+
 class UnattachedShares:
     """Two shares that are not attached to the workspace, read through their URLs.
 

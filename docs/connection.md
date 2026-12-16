@@ -82,7 +82,7 @@ sources:
       - name: events
 ```
 
-Likewise, a model configured with `database='model_target_database'` causes `model_target_database` to be attached. These databases must already exist and be accessible to the token.
+Likewise, a model configured with `database='model_target_database'` causes `model_target_database` to be attached.
 
 The adapter does not inspect raw SQL, hooks, or custom macros for database names. Add those databases to the profile's `attach_databases` list, which dbt also attaches. Use plain names such as `reference_data`, without an `md:` prefix or connection string.
 

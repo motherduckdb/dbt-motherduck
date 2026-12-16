@@ -64,7 +64,7 @@ class MotherDuckConnectionManager(SQLConnectionManager):
         # https://motherduck.com/docs/key-tasks/authenticating-and-connecting-to-motherduck/attach-modes/
         # this callback is set by the MotherDuckAdapter (which owns the connection) and
         # returns which databases are needed to run the dbt project.
-        self.databases_needed_callback = self._uninitialized_databases_needed
+        self.databases_in_project_callback = self._uninitialized_databases_in_project
         # Shares already checked against workspace database names, to warn once per run instead of per thread.
         self._shares_tested_for_shadowing = set()
         # Shared by all threads so `authenticator: externalbrowser` logs in once per run.
@@ -80,7 +80,7 @@ class MotherDuckConnectionManager(SQLConnectionManager):
         if connection.state == ConnectionState.OPEN:
             return connection
         credentials = connection.credentials
-        databases = self.databases_needed_callback()
+        databases = self.databases_in_project_callback()
         handle = None
         setting_name = None
         try:
@@ -407,9 +407,9 @@ class MotherDuckConnectionManager(SQLConnectionManager):
         return redact_share_ids(redact(message, credentials.token))
 
     @staticmethod
-    def _uninitialized_databases_needed():
+    def _uninitialized_databases_in_project():
         raise DbtInternalError(
-            "The adapter must initialize databases_needed_callback before opening a connection. "
+            "The adapter must initialize databases_in_project_callback before opening a connection. "
             "This code should never be reached. If you encounter this error, "
             "contact MotherDuck support at support@motherduck.com."
         )
@@ -454,12 +454,14 @@ class MotherDuckConnectionManager(SQLConnectionManager):
             return connect(self.browser_authenticator.get_token(client_id))
 
     def _attach_databases(self, handle, databases):
-        # Keyed by casefolded name, because database names are case-insensitive.
+        # important to standardize the case of all dbs, since duckdb/md is case-insensitive in relation names
         targets = {
             entry.name.casefold(): entry for entry in map(AttachTarget.parse, databases)
         }
         if not targets:
             return
+        # returns values only from the current target
+        explicitly_declared_dbs = self.profile.credentials.declared_databases()
         logger = AdapterLogger("MotherDuck")
         with handle.cursor() as cursor:
             attached_databases = cursor.execute(
@@ -495,12 +497,18 @@ class MotherDuckConnectionManager(SQLConnectionManager):
                     except psycopg.Error as exc:
                         if "no database/share named" not in str(exc):
                             raise
-                        raise AttachError(
-                            f"{exc}. dbt needs {name!r} because the project or the "
-                            "profile's attach_databases references it. If it is a share "
-                            "that is not attached to your workspace, add its share URL "
-                            f"(md:_share/{name}/<share id>) to attach_databases."
-                        ) from None
+                        if key in explicitly_declared_dbs:
+                            raise AttachError(
+                                f"{exc}. dbt needs {name!r} because it's the target "
+                                f"database or part of 'attach_databases'. "
+                                f"{missing_db_error_hint(name)}"
+                            ) from None
+                        logger.debug(
+                            f"Could not attach the database {name!r}, which the "
+                            f"project references: {exc}. Queries that use it will "
+                            f"fail. {missing_db_error_hint(name)}"
+                        )
+                        continue
                     logger.debug(f"Attached database {name!r}")
             shares = {key: entry for key, entry in targets.items() if entry.is_share}
             if shares:
@@ -645,6 +653,18 @@ class AttachTarget(NamedTuple):
         if share is None:
             return cls(target, target, False)
         return cls(*share, True)
+
+
+def missing_db_error_hint(name, *, readable_as_share=True):
+    hint = "Check that it exists and that this account has access to it."
+    if readable_as_share:
+        # Shares are read-only, so this does not help a database dbt writes to.
+        hint += (
+            " If it is a share that is not attached to your workspace, add its "
+            f"share URL (md:_share/{name}/<share id>) to the profile's "
+            "'attach_databases'."
+        )
+    return hint
 
 
 def is_auth_failure(exc):

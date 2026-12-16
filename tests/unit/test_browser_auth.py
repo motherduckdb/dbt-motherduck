@@ -320,7 +320,7 @@ def open_connection(monkeypatch, credentials, outcomes):
     manager = MotherDuckConnectionManager(
         SimpleNamespace(credentials=credentials), multiprocessing.get_context("spawn")
     )
-    manager.databases_needed_callback = list
+    manager.databases_in_project_callback = list
     connection = Connection(
         type="motherduck",
         name="test",
