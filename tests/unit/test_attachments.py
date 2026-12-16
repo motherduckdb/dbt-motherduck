@@ -151,14 +151,36 @@ def test_share_name_taken_by_something_else_fails(manager):
     assert "already attached to 'judge'" in str(error.value)
 
 
-def test_missing_database_hints_at_share_urls(manager):
+def test_missing_declared_database_hints_at_share_urls(manager):
+    manager.profile.credentials.attach_databases.append("Judge")
     with pytest.raises(AttachError) as error:
         manager._attach_databases(FakeSession(), ("db", "judge"))
     assert 'no database/share named "judge" found' in str(error.value)
     assert "md:_share/judge/<share id>" in str(error.value)
 
 
-def databases_needed(attach_databases, node_databases):
+def test_missing_discovered_database_does_not_fail_the_session(manager):
+    # Another user of the same project may be the one with access to `judge`.
+    session = FakeSession(workspace={"other"})
+    manager._attach_databases(session, ("db", "judge", "other"))
+    assert session.attached == {"db": "db", "other": "other"}
+
+
+def test_other_attach_errors_still_fail_the_session(manager):
+    session = FakeSession()
+
+    def execute(statement, original=session.execute):
+        text = statement if isinstance(statement, str) else statement.as_string(None)
+        if text.startswith("attach"):
+            raise psycopg.errors.InternalError_("IO Error: the duckling is gone")
+        return original(statement)
+
+    session.execute = execute
+    with pytest.raises(psycopg.Error, match="duckling is gone"):
+        manager._attach_databases(session, ("db", "judge"))
+
+
+def databases_in_project(attach_databases, node_databases):
     from dbt.adapters.motherduck.impl import MotherDuckAdapter
 
     credentials = MotherDuckCredentials(
@@ -183,12 +205,12 @@ def databases_needed(attach_databases, node_databases):
         get_macro_resolver=lambda: SimpleNamespace(nodes=nodes),
         _reject_share_url=MotherDuckAdapter._reject_share_url,
     )
-    return MotherDuckAdapter._get_databases_needed(adapter)
+    return MotherDuckAdapter._get_databases_in_project(adapter)
 
 
 def test_declared_share_owns_its_name_in_the_project():
     # Sources say `database: judge`; the session attaches the URL instead of the name.
-    assert databases_needed([f"md:{SHARE}"], ["db", "Judge", "other"]) == (
+    assert databases_in_project([f"md:{SHARE}"], ["db", "Judge", "other"]) == (
         "db",
         SHARE,
         "other",
@@ -197,7 +219,7 @@ def test_declared_share_owns_its_name_in_the_project():
 
 def test_share_urls_are_normalized_to_one_path_per_share():
     share_id = SHARE.rsplit("/", 1)[1]
-    assert databases_needed(
+    assert databases_in_project(
         [
             # Any prefix, any case of the share id, and repeats are one share.
             f"md:_share/hatchery-data/{share_id.upper()}",
@@ -212,7 +234,20 @@ def test_share_url_as_a_node_database_says_what_to_do():
     from dbt_common.exceptions import DbtRuntimeError
 
     with pytest.raises(DbtRuntimeError) as error:
-        databases_needed([], [f"md:{SHARE}"])
+        databases_in_project([], [f"md:{SHARE}"])
     assert "model.project.m0 sets its database to a share URL" in str(error.value)
     assert "share name 'judge'" in str(error.value)
     assert SHARE_ID not in str(error.value)
+
+
+def test_flight_attaches_only_what_the_worker_session_attached():
+    from dbt.adapters.motherduck.impl import MotherDuckAdapter
+
+    adapter = SimpleNamespace(
+        execute=lambda sql, fetch: (
+            None,
+            SimpleNamespace(rows=[("db",), ("Other",), ("judge",)]),
+        ),
+        _get_databases_in_project=lambda: ("db", "no_access", "other", SHARE),
+    )
+    assert MotherDuckAdapter._get_databases_attached(adapter) == ["db", "other", SHARE]

@@ -1,0 +1,3 @@
+kind: Features
+body: A database that dbt discovers in the project but cannot attach no longer fails the connection, so one project can run as several users that each have access to the databases of the models they run. Only the nodes that use the database fail, with an error that says dbt could not attach it. The profile's `database` and `attach_databases` are still required
+time: 2026-12-16T10:00:00.000000+01:00

@@ -158,16 +158,21 @@ def materialize(df, con):
 
 {% macro motherduck__create_schema(relation) -%}
   {%- call statement('create_schema') -%}
-    {% set sql %}
+    {% set find_db_sql %}
         select type from duckdb_databases()
         where lower(database_name)='{{ relation.database | lower | replace("'", "''") }}'
-        and type != 'duckdb'
     {% endset %}
-    {% set results = run_query(sql) %}
-    {% if results|length == 0 %}
-        create schema if not exists {{ relation.without_identifier() }}
+    {% set find_db_results = run_query(find_db_sql) %}
+    {% if find_db_results | length == 0 %} {# db not found #}
+        {#-- MotherDuck would interpret `create schema if not exists missing_db.schema` as a
+             nested schema and fail with an unhelpful message --#}
+        {{ exceptions.raise_compiler_error(
+            "Cannot create the schema " ~ relation.without_identifier()
+            ~ ": dbt could not attach the database '" ~ relation.database
+            ~ "' to this session. " ~ adapter.missing_target_database_hint(relation.database)
+        )}}
     {% else %}
-        {% set attached_type = results.columns[0].values()[0] %}
+        {% set attached_type = find_db_results.columns[0].values()[0] %}
         {% if attached_type == 'sqlite' and relation.schema != 'main' %}
             {{ exceptions.raise_compiler_error(
                 "Schema must be 'main' when writing to sqlite "
