@@ -2,7 +2,7 @@
 # acdab5dfc85715572bbf43fcf2b318a5ed1bfa16, dbt/adapters/duckdb/impl.py.
 from collections import defaultdict
 from datetime import date
-from threading import Lock
+from threading import Lock, RLock
 from uuid import uuid4
 
 from dbt.adapters.base.impl import ConstraintSupport
@@ -82,6 +82,14 @@ class MotherDuckAdapter(SQLAdapter):
         self._temp_relations_lock = Lock()
         self._flight_runner: FlightRunner | None = None
         self._flight_runner_lock = Lock()
+        # Looked up once per run, see mv_triggers_may_exist
+        self._supports_triggers: bool | None = None
+        self._mv_triggers_exist: bool | None = None
+        self._mv_trigger_state_lock = RLock()
+        # upstream relation -> the merge materialized_view that put MERGE triggers on it
+        # during this invocation (see claim_mv_merge_upstream)
+        self._mv_merge_claims: dict[str, str] = {}
+        self._mv_merge_claims_lock = Lock()
 
     @classmethod
     def date_function(cls):
@@ -352,6 +360,74 @@ class MotherDuckAdapter(SQLAdapter):
             },
         )
         return {**parsed_model, FLIGHT_NAME_KEY: name}
+
+    @available
+    def supports_triggers(self) -> bool:
+        """Whether the server's DuckDB has triggers, which arrived in DuckDB 2.0 together with
+        duckdb_triggers(). Looks the function up rather than calling it, since a failed query
+        would abort the caller's transaction."""
+        with self._mv_trigger_state_lock:
+            if self._supports_triggers is None:
+                _, table = self.execute(
+                    "SELECT count(*) FROM duckdb_functions() "
+                    "WHERE function_name = 'duckdb_triggers'",
+                    fetch=True,
+                )
+                self._supports_triggers = bool(table.rows and table.rows[0][0])
+            return self._supports_triggers
+
+    @available
+    def mv_triggers_may_exist(self) -> bool:
+        """Whether any materialized_view trigger can exist in this run: one existed when the
+        run first asked, or the run has since created one. Projects without materialized
+        views then skip every duckdb_triggers() lookup."""
+        with self._mv_trigger_state_lock:
+            if self._mv_triggers_exist is None:
+                if not self.supports_triggers():
+                    self._mv_triggers_exist = False
+                else:
+                    # Also matches the pre-release dbt_mv__ names. duckdb_triggers() walks
+                    # every attached database, so this runs once rather than per relation.
+                    _, table = self.execute(
+                        "SELECT 1 FROM duckdb_triggers() "
+                        "WHERE starts_with(trigger_name, 'dbt_mv') LIMIT 1",
+                        fetch=True,
+                    )
+                    self._mv_triggers_exist = bool(table.rows)
+            return self._mv_triggers_exist
+
+    @available
+    def note_mv_triggers_created(self) -> str:
+        """Called while rendering CREATE TRIGGER, before it runs, so later lookups in this run
+        query duckdb_triggers() again."""
+        with self._mv_trigger_state_lock:
+            self._mv_triggers_exist = True
+        return ""
+
+    @available
+    def claim_mv_merge_upstream(
+        self, upstream: str, materialized_view: str
+    ) -> str | None:
+        """Claim `upstream` for the MERGE triggers of `materialized_view` in this run.
+
+        DuckDB 2.0.x fails every write to a table with two MERGE triggers for the same event,
+        and dbt doesn't detect the version, so one table carries MERGE triggers from only one
+        materialized view. Views built concurrently can't see each other's uncommitted triggers, so the threads
+        of one dbt invocation coordinate here instead: the first view to claim an upstream
+        keeps it. Returns None when the claim succeeds (or the view already holds it), else
+        the view that holds it.
+        """
+        with self._mv_merge_claims_lock:
+            holder = self._mv_merge_claims.setdefault(upstream, materialized_view)
+        return None if holder == materialized_view else holder
+
+    @available
+    def require_triggers(self, feature: str) -> None:
+        if not self.supports_triggers():
+            raise DbtRuntimeError(
+                f"{feature} requires DuckDB 2.0 or later, which added CREATE TRIGGER. "
+                "This MotherDuck server's DuckDB has no duckdb_triggers()."
+            )
 
     @available
     def warn_once(self, msg):

@@ -1,0 +1,5 @@
+kind: Features
+body: "Add a materialized_view materialization that keeps a table current with DuckDB triggers. Not usable until MotherDuck enables triggers"
+time: 2026-12-04T12:00:00.000000-08:00
+custom:
+  Issue: 31
