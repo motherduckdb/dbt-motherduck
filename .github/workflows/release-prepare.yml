@@ -90,6 +90,25 @@ jobs:
             echo "Undoing $(git log -1 --format='%h %s' "$commit")"
             git diff --no-renames "$commit^" "$commit" -- .changes | git apply -R
           done
+      - name: Link changie changelog entries to their pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          shopt -s nullglob
+          for entry in .changes/unreleased/*.yaml; do
+            commit=$(git log --diff-filter=A --format=%H -1 -- "$entry")
+            pr=$(gh api "repos/$GH_REPO/commits/$commit/pulls" \
+              --jq "[.[] | select(.merge_commit_sha == \"$commit\") | .number][0] // empty")
+            awk '/^custom:/ { skip = 1; next } skip && /^[[:space:]]/ { next } { skip = 0; print }' \
+              "$entry" > "$entry.tmp"
+            if [[ -n "$pr" ]]; then
+              printf 'custom:\n  PR: %s\n' "$pr" >> "$entry.tmp"
+            else
+              echo "::warning file=$entry::$commit added this entry without a pull request, so the release notes don't link it."
+            fi
+            mv "$entry.tmp" "$entry"
+          done
       - name: Check for staged prerelease entries
         id: changes
         shell: bash
