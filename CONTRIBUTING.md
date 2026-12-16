@@ -60,4 +60,5 @@ need release notes, such as documentation-only or CI-only pull requests.
 ## How to release
 - Run the `release-prepare` workflow with the tag to release.
 - It will open a new PR that runs CI on the release candidate.
-- Merging that PR triggers the release.
+- Merging that PR triggers the release. It will fail if main has advanced.
+- If any issues, rerunning `release-prepare` will overwrite the release branch with a new version off main.
