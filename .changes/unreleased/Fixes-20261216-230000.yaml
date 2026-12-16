@@ -1,0 +1,3 @@
+kind: Fixes
+body: Database names are compared with `lower()`, like dbt-core does, instead of `casefold()`. A project that uses both `straße` and `strasse`, which are two databases in MotherDuck, now attaches both.
+time: 2026-12-16T23:00:00.000000+01:00

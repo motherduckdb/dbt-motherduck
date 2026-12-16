@@ -16,7 +16,7 @@ SHARE_ID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
 def looks_like_share_url(value: str) -> bool:
     # Case-insensitive, like parse_share_url and MotherDuck itself.
-    return value.strip().casefold().removeprefix("md:").startswith("_share/")
+    return value.strip().lower().removeprefix("md:").startswith("_share/")
 
 
 def redact_share_ids(text: str) -> str:
@@ -196,7 +196,7 @@ class MotherDuckCredentials(Credentials):
             or "\x00" in name
             or "=" in name
             or name.startswith(("postgres://", "postgresql://"))
-            or (name.casefold().startswith("md:") and not looks_like_share_url(name))
+            or (name.lower().startswith("md:") and not looks_like_share_url(name))
             for name in self.attach_databases
         ):
             raise DbtRuntimeError(
@@ -216,22 +216,22 @@ class MotherDuckCredentials(Credentials):
                     "CREATE SHARE, LIST SHARES, and the MotherDuck UI"
                 )
             name, path = share
-            other = shares.setdefault(name.casefold(), share)
+            other = shares.setdefault(name.lower(), share)
             if other[1] != path:
                 raise DbtRuntimeError(
                     f"attach_databases lists two different shares named {name!r}. "
                     "A share is attached under its share name, so a dbt run can use "
                     "only one of them. Keep one per profile output"
                 )
-        if self.database.casefold() in shares:
-            name, _ = shares[self.database.casefold()]
+        if self.database.lower() in shares:
+            name, _ = shares[self.database.lower()]
             raise DbtRuntimeError(
                 f"attach_databases lists a share named {name!r}, which is attached "
                 "under its share name. That is also the profile's database, and a "
                 "dbt run can use a name for only one of them"
             )
         for entry in self.attach_databases:
-            if not looks_like_share_url(entry) and entry.casefold() in shares:
+            if not looks_like_share_url(entry) and entry.lower() in shares:
                 raise DbtRuntimeError(
                     f"attach_databases lists both the database {entry!r} and a share "
                     "with that share name, which is attached under its share name. "
@@ -262,7 +262,7 @@ class MotherDuckCredentials(Credentials):
         declared = {}
         for entry in (self.database, *self.attach_databases):
             name, target = parse_share_url(entry) or (entry, entry)
-            declared[name.casefold()] = target
+            declared[name.lower()] = target
         return declared
 
     def connection_info(self, *, with_aliases: bool = False):

@@ -33,7 +33,10 @@ from dbt.adapters.motherduck.browser_auth import (
     BrowserAuthError,
     redact,
 )
-from dbt.adapters.motherduck.credentials import parse_share_url, redact_share_ids
+from dbt.adapters.motherduck.credentials import (
+    parse_share_url,
+    redact_share_ids,
+)
 
 # libpq drops the server's SQLSTATE for errors raised while connecting, so a
 # rejected token can only be recognized by the MotherDuck PG endpoint's messages.
@@ -456,7 +459,7 @@ class MotherDuckConnectionManager(SQLConnectionManager):
     def _attach_databases(self, handle, databases):
         # important to standardize the case of all dbs, since duckdb/md is case-insensitive in relation names
         targets = {
-            entry.name.casefold(): entry for entry in map(AttachTarget.parse, databases)
+            entry.name.lower(): entry for entry in map(AttachTarget.parse, databases)
         }
         if not targets:
             return
@@ -467,7 +470,7 @@ class MotherDuckConnectionManager(SQLConnectionManager):
             attached_databases = cursor.execute(
                 "select alias from md_attached_databases()"
             ).fetchall()
-            attached_database_names = {row[0].casefold() for row in attached_databases}
+            attached_database_names = {row[0].lower() for row in attached_databases}
             for key in sorted(targets):
                 name, target, is_share = targets[key]
                 if is_share:
@@ -520,7 +523,7 @@ class MotherDuckConnectionManager(SQLConnectionManager):
         # A share must end up attached under its share name, because that is the
         # name sources use. Fail here instead of on a later catalog error.
         paths = {
-            row[0].casefold(): row[1]
+            row[0].lower(): row[1]
             for row in cursor.execute(
                 "select database_name, path from duckdb_databases()"
             ).fetchall()
@@ -532,7 +535,7 @@ class MotherDuckConnectionManager(SQLConnectionManager):
                     f"database named {name!r} exists in the session. Sources that use "
                     f"{name!r} as their database would not resolve."
                 )
-            if (paths[key] or "").casefold() != target.casefold():
+            if (paths[key] or "").lower() != target.lower():
                 raise AttachError(
                     f"The share {name!r} from attach_databases must be attached as "
                     f"database {name!r}, but that name is already attached to "
@@ -558,11 +561,11 @@ class MotherDuckConnectionManager(SQLConnectionManager):
             return
         self._shares_tested_for_shadowing.update(pending)
         for alias, fully_qualified_name in rows:
-            key = (alias or "").casefold()
+            key = (alias or "").lower()
             if key not in pending:
                 continue
             name, target, _ = shares[key]
-            if (fully_qualified_name or "").casefold() == f"md:{target}".casefold():
+            if (fully_qualified_name or "").lower() == f"md:{target}".lower():
                 continue
             AdapterLogger("MotherDuck").warning(
                 f"The share {name!r} from attach_databases is attached as database "

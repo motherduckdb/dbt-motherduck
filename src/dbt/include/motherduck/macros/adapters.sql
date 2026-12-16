@@ -140,7 +140,7 @@ def materialize(df, con):
     select schema_name
     from duckdb_schemas()
     {% if database is not none %}
-    where lower(database_name) = '{{ database | lower | replace("'", "''") }}'
+    where lower(database_name) = lower('{{ database | replace("'", "''") }}')
     {% endif %}
   {% endset %}
   {{ return(run_query(sql)) }}
@@ -150,8 +150,8 @@ def materialize(df, con):
   {% set sql -%}
         select count(*)
         from duckdb_schemas()
-        where lower(schema_name) = '{{ schema | lower | replace("'", "''") }}'
-        and lower(database_name) = '{{ information_schema.database | lower | replace("'", "''") }}'
+        where lower(schema_name) = lower('{{ schema | replace("'", "''") }}')
+        and lower(database_name) = lower('{{ information_schema.database | replace("'", "''") }}')
   {%- endset %}
   {{ return(run_query(sql)) }}
 {% endmacro %}
@@ -160,7 +160,7 @@ def materialize(df, con):
   {%- call statement('create_schema') -%}
     {% set find_db_sql %}
         select type from duckdb_databases()
-        where lower(database_name)='{{ relation.database | lower | replace("'", "''") }}'
+        where lower(database_name) = lower('{{ relation.database | replace("'", "''") }}')
     {% endset %}
     {% set find_db_results = run_query(find_db_sql) %}
     {% if find_db_results | length == 0 %} {# db not found #}
@@ -199,8 +199,8 @@ def materialize(df, con):
       schema: schema_name,
       type: 'table'
     from duckdb_tables()
-    where lower(schema_name) = '{{ schema_relation.schema | lower | replace("'", "''") }}'
-      and lower(database_name) = '{{ schema_relation.database | lower | replace("'", "''") }}'
+    where lower(schema_name) = lower('{{ schema_relation.schema | replace("'", "''") }}')
+      and lower(database_name) = lower('{{ schema_relation.database | replace("'", "''") }}')
 
     union all
 
@@ -210,8 +210,8 @@ def materialize(df, con):
       schema: schema_name,
       type: 'view'
     from duckdb_views()
-    where lower(schema_name) = '{{ schema_relation.schema | lower | replace("'", "''") }}'
-      and lower(database_name) = '{{ schema_relation.database | lower | replace("'", "''") }}'
+    where lower(schema_name) = lower('{{ schema_relation.schema | replace("'", "''") }}')
+      and lower(database_name) = lower('{{ schema_relation.database | replace("'", "''") }}')
   {% endcall %}
   {{ return(load_result('list_relations_without_caching').table) }}
 {% endmacro %}
