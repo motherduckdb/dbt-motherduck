@@ -39,7 +39,8 @@
   {% do adapter.require_triggers("The materialized_view materialization") %}
   {%- set settings = api.Relation.materialized_view_settings(
         motherduck__mv_config('refresh'), motherduck__mv_config('refresh_key'),
-        motherduck__mv_config('refresh_strategy'), motherduck__mv_config('refresh_key_upstreams')) -%}
+        motherduck__mv_config('refresh_strategy'), motherduck__mv_config('refresh_key_upstreams'),
+        config.get('indexes')) -%}
   {%- set upstream_info = motherduck__mv_upstream_relations(model, mv_relation) -%}
   {%- set keyed_upstreams = motherduck__mv_keyed_upstreams(mv_relation, upstream_info, settings, quiet) -%}
   {{ return(settings.with_definition(motherduck__mv_strip_sql(compiled_code), upstream_info['relations'], keyed_upstreams)) }}
@@ -102,8 +103,8 @@
 {% endmacro %}
 
 {#-- dbt's get_alter_materialized_view_as_sql. Changes that need a rebuild replace the view;
-     otherwise its rows are current, so only the triggers are swapped for ones with the new
-     settings. --#}
+     otherwise its rows are current, so only the triggers and indexes are swapped for ones
+     with the new settings. --#}
 {% macro motherduck__get_alter_materialized_view_as_sql(relation, configuration_changes, sql, existing_relation, backup_relation, intermediate_relation) %}
   {% if configuration_changes.requires_full_refresh %}
     {{ return(get_replace_sql(existing_relation, relation, sql)) }}
@@ -113,7 +114,13 @@
   {%- do motherduck__mv_check_merge_conflicts(target_relation, state.upstreams, state.refresh_strategy) -%}
   {%- set columns = adapter.get_columns_in_relation(target_relation) -%}
   {%- do motherduck__mv_validate_refresh_key(target_relation, columns, state.refresh_key) -%}
-  {{ return(motherduck__mv_drop_triggers_sql(motherduck__get_mv_triggers_for(target_relation)) ~ motherduck__mv_triggers_sql(target_relation, columns, state)) }}
+  {%- do drop_indexes_on_relation(target_relation) -%}
+  {%- set create_indexes -%}
+    {%- for index_dict in config.get('indexes', []) %}
+  {{ get_create_index_sql(target_relation, index_dict) }};
+    {%- endfor %}
+  {%- endset -%}
+  {{ return(motherduck__mv_drop_triggers_sql(motherduck__get_mv_triggers_for(target_relation)) ~ create_indexes ~ motherduck__mv_triggers_sql(target_relation, columns, state)) }}
 {% endmacro %}
 
 {#-- dbt's drop_materialized_view: its triggers, then its table. --#}
@@ -572,7 +579,8 @@ drop trigger if exists {{ adapter.quote(t['trigger_name']) }} on {{ api.Relation
   triggers and reload the rows in place: add any new columns, DELETE, then INSERT BY NAME.
   Both writes fire the triggers. Returns true when it did (the caller then skips its swap);
   otherwise it detached the dependent views, because an existing column was dropped or
-  retyped, or the constraints or DuckLake layout changed, none of which a reload carries over.
+  retyped, or the constraints or DuckLake layout changed, none of which a reload carries over,
+  or because another table's foreign key references it, which makes the DELETE fail.
 --#}
 {% macro motherduck__mv_prepare_replace(existing_relation, intermediate_relation) %}
   {% if existing_relation is none or not (existing_relation.is_table or existing_relation.is_materialized_view) or not adapter.mv_triggers_may_exist() %}
@@ -598,7 +606,12 @@ drop trigger if exists {{ adapter.quote(t['trigger_name']) }} on {{ api.Relation
   {% set layout_configured = adapter.is_ducklake(existing_relation) and (
        motherduck__get_partitioned_by(existing_relation, false) or motherduck__get_sorted_by(existing_relation, false)) %}
 
-  {% if incompatible %}
+  {#-- DELETE fails while a foreign key references the rows --#}
+  {% set fk_dependents = motherduck__mv_foreign_key_dependents(existing_relation) %}
+
+  {% if fk_dependents %}
+    {% set reason = existing_relation ~ " is referenced by a foreign key from " ~ (fk_dependents | join(', ')) ~ ", so it can't be reloaded in place" %}
+  {% elif incompatible %}
     {% set reason = "The column(s) " ~ (incompatible | sort | join(', ')) ~ " of " ~ existing_relation ~ " were dropped or changed type, default or nullability" %}
   {% elif old['constraints'] != new['constraints'] %}
     {% set reason = "The constraints of " ~ existing_relation ~ " changed" %}
@@ -628,6 +641,20 @@ drop trigger if exists {{ adapter.quote(t['trigger_name']) }} on {{ api.Relation
   {{ return(true) }}
 {% endmacro %}
 
+{#-- The tables whose foreign keys reference `relation` (DuckDB foreign keys stay within a
+     schema). --#}
+{% macro motherduck__mv_foreign_key_dependents(relation) %}
+  {% call statement('mv_foreign_key_dependents', fetch_result=True) %}
+    select distinct table_name from duckdb_constraints()
+    where constraint_type = 'FOREIGN KEY'
+      and lower(database_name) = lower({{ motherduck__mv_sql_string(relation.database) }})
+      and lower(schema_name) = lower({{ motherduck__mv_sql_string(relation.schema) }})
+      and lower(referenced_table) = lower({{ motherduck__mv_sql_string(relation.identifier) }})
+    order by table_name
+  {% endcall %}
+  {{ return(load_result('mv_foreign_key_dependents').table.columns[0].values() | list) }}
+{% endmacro %}
+
 {#-- A table's columns, by lowercased name, and its constraints. A new NOT NULL or CHECK on
      an added column shows up as a constraint change. --#}
 {% macro motherduck__mv_table_definition(relation) %}
@@ -646,8 +673,12 @@ drop trigger if exists {{ adapter.quote(t['trigger_name']) }} on {{ api.Relation
     {% do columns.update({row[0] | lower: {'name': row[0], 'data_type': row[1], 'default': row[2], 'nullable': row[3]}}) %}
   {% endfor %}
   {% call statement('mv_table_constraints', fetch_result=True) %}
+    {#-- A foreign key's columns keep their order, paired with the referenced columns --#}
     select constraint_type || ' ' || coalesce(expression, '') || ' '
-             || lower(list_sort(constraint_column_names)::varchar)
+             || case when constraint_type = 'FOREIGN KEY'
+                  then lower(constraint_column_names::varchar) || ' references '
+                       || lower(coalesce(referenced_table, '')) || lower(referenced_column_names::varchar)
+                  else lower(list_sort(constraint_column_names)::varchar) end
     from duckdb_constraints() where {{ where }}
     order by all
   {% endcall %}

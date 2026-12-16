@@ -1124,3 +1124,190 @@ class TestMaterializedViewLookupsSkippedWithoutViews:
         ):
             _, log = run_dbt_and_capture(["--debug", *args])
             assert log.count("duckdb_triggers()") == 1, args
+
+
+@pytest.mark.usefixtures("requires_triggers")
+class TestMaterializedViewMissingTriggersRebuild(BaseMaterializedView):
+    """Writes made while a trigger was missing never reached the view, so a view with an
+    incomplete set of triggers is rebuilt, not just re-attached."""
+
+    def test_missing_triggers_rebuild(self, project):
+        s = project.test_schema
+        for table, name in rows(
+            project,
+            "select table_name, trigger_name from duckdb_triggers() "
+            f"where starts_with(trigger_name, 'dbt_mv:{s}:order_totals:insert:') "
+            "and table_name = 'orders'",
+        ):
+            project.run_sql(f'drop trigger "{name}" on {s}.{table}')
+        project.run_sql(f"insert into {s}.orders values (9, 1, 1000)")
+        with pytest.raises(AssertionError):
+            assert_mv_current(project, "order_totals", ORDER_TOTALS_FULL_QUERY)
+
+        _, log = run_dbt_and_capture(["run", "-s", "order_totals"])
+        assert "some of its triggers are missing" in log
+        assert_triggers_are(project, "order_totals", 2, default_strategy(project))
+        exercise_dml(project, "order_totals", ORDER_TOTALS_FULL_QUERY)
+
+
+def mv_index_count(project, name):
+    return rows(
+        project,
+        "select count(*) from duckdb_indexes() "
+        f"where schema_name = '{project.test_schema}' and table_name = '{name}'",
+    )[0][0]
+
+
+@pytest.mark.usefixtures("requires_triggers")
+class TestMaterializedViewIndexChange(BaseMaterializedView):
+    """Adding, changing or removing indexes applies without rebuilding the table."""
+
+    def test_index_changes_apply(self, project):
+        assert mv_index_count(project, "order_totals") == 0
+        add_marker(project)
+
+        write_model(
+            project,
+            "order_totals",
+            order_totals_with(indexes=[{"columns": ["region_code"]}]),
+        )
+        _, log = run_dbt_and_capture(["run", "-s", "order_totals"])
+        assert "its refresh settings or indexes changed" in log
+        assert mv_index_count(project, "order_totals") == 1
+        assert has_marker(project)
+
+        write_model(
+            project,
+            "order_totals",
+            order_totals_with(
+                indexes=[{"columns": ["region_code", "total"], "unique": True}]
+            ),
+        )
+        run_dbt(["run", "-s", "order_totals"])
+        sql = rows(
+            project,
+            "select sql from duckdb_indexes() "
+            f"where schema_name = '{project.test_schema}' and table_name = 'order_totals'",
+        )[0][0]
+        assert sql.lower().startswith("create unique index")
+        assert has_marker(project)
+
+        # Unchanged: no-op
+        _, log = run_dbt_and_capture(["run", "-s", "order_totals"])
+        assert "indexes changed" not in log
+
+        write_model(project, "order_totals", order_totals_full_sql)
+        run_dbt(["run", "-s", "order_totals"])
+        assert mv_index_count(project, "order_totals") == 0
+        assert has_marker(project)
+        project.run_sql(
+            f"delete from {project.test_schema}.order_totals where region_code = 'marker'"
+        )
+        exercise_dml(project, "order_totals", ORDER_TOTALS_FULL_QUERY)
+
+
+fk_parent_schema_yml = """
+version: 2
+models:
+  - name: parent
+    config:
+      contract: {enforced: true}
+    columns:
+      - {name: id, data_type: int, constraints: [{type: primary_key}]}
+  - name: other_parent
+    config:
+      contract: {enforced: true}
+    columns:
+      - {name: id, data_type: int, constraints: [{type: primary_key}]}
+  - name: child
+    config:
+      contract: {enforced: true}
+    columns:
+      - name: parent_id
+        data_type: int
+        constraints: [{type: foreign_key, to: ref('parent'), to_columns: [id]}]
+      - {name: amount, data_type: int}
+"""
+
+fk_models = {
+    "parent.sql": "{{ config(materialized='table') }} select 1 as id",
+    "other_parent.sql": "{{ config(materialized='table') }} select 1 as id",
+    "child.sql": """
+-- depends_on: {{ ref('parent') }}
+-- depends_on: {{ ref('other_parent') }}
+{{ config(materialized='table') }}
+select 1 as parent_id, 5 as amount
+""",
+    "schema.yml": fk_parent_schema_yml,
+}
+
+
+def child_references(project):
+    return rows(
+        project,
+        "select referenced_table from duckdb_constraints() "
+        f"where schema_name = '{project.test_schema}' and table_name = 'child' "
+        "and constraint_type = 'FOREIGN KEY'",
+    )
+
+
+@pytest.mark.usefixtures("requires_triggers")
+class TestMaterializedViewForeignKeyTargetChange:
+    """Pointing a watched table's foreign key at another table is a constraint change."""
+
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {
+            **fk_models,
+            "child_total.sql": "{{ config(materialized='materialized_view') }} "
+            "select sum(amount) as total from {{ ref('child') }}",
+        }
+
+    def test_target_change_detaches(self, project):
+        run_dbt(["run"])
+        assert child_references(project) == [("parent",)]
+
+        write_file(
+            fk_parent_schema_yml.replace(
+                "to: ref('parent')", "to: ref('other_parent')"
+            ),
+            project.project_root,
+            "models",
+            "schema.yml",
+        )
+        _, log = run_dbt_and_capture(["run", "-s", "child"])
+        assert "The constraints of" in log
+        assert child_references(project) == [("other_parent",)]
+        assert mv_triggers(project, "child_total") == []
+
+
+@pytest.mark.usefixtures("requires_triggers")
+class TestMaterializedViewForeignKeyParentUpstream:
+    """A watched table that another table's foreign key references can't be reloaded with
+    DELETE, so dbt detaches its views with a warning and takes the usual rebuild path."""
+
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {
+            **fk_models,
+            "parent_count.sql": "{{ config(materialized='materialized_view') }} "
+            "select count(*) as n from {{ ref('parent') }}",
+        }
+
+    def test_parent_rebuild(self, project):
+        run_dbt(["run"])
+        assert len(mv_triggers(project, "parent_count")) == triggers_per_upstream(
+            default_strategy(project)
+        )
+        # MotherDuck can't rebuild a table that a foreign key references, with or
+        # without triggers, so the model fails, and its transaction restores the triggers
+        _, log = run_dbt_and_capture(["run", "-s", "parent"], expect_pass=False)
+        assert "is referenced by a foreign key from child" in log
+        assert "depend on it" in log
+        assert len(mv_triggers(project, "parent_count")) == triggers_per_upstream(
+            default_strategy(project)
+        )
+        s = project.test_schema
+        assert rows(project, f"select * from {s}.child") == [(1, 5)]
+        project.run_sql(f"insert into {s}.parent values (2)")
+        assert rows(project, f"select n from {s}.parent_count") == [(2,)]

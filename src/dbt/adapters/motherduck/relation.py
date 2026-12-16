@@ -105,12 +105,14 @@ class MotherDuckRelation(BaseRelation):
         refresh_key: Any = None,
         refresh_strategy: Any = None,
         refresh_key_upstreams: Any = None,
+        indexes: Any = None,
     ) -> MotherDuckMaterializedViewSettings:
         return MotherDuckMaterializedViewSettings.parse(
             refresh=refresh,
             refresh_key=refresh_key,
             refresh_strategy=refresh_strategy,
             refresh_key_upstreams=refresh_key_upstreams,
+            indexes=indexes,
         )
 
     @classmethod
