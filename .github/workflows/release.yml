@@ -1,17 +1,40 @@
 name: Release
 
-# Publishes the newest release notes in .changes once CI passes on the commit
-# that has them, unless their version is already tagged. Prepare release opens
-# the pull request that adds them. The package is built from that commit and
-# published to PyPI, and the GitHub release creates the tag. hatch-vcs reads the
-# package version from the tag, so the build tags the commit locally first, and
-# nothing is tagged on GitHub until PyPI has the package. The tag is what marks a
-# version as released, so rerunning a failed run picks up where it stopped.
+# This workflow releases a new version of dbt-motherduck on PyPI.
+
+# A release starts by running the workflow defined on release-prepare.yml,
+# which creates opens a PR that generates release notes and runs the testing suite.
+# Merging that PR triggers this workflow.
+
+# Overview of the complete release process:
+#
+#   Prepare release (manual run with a version and a branch)
+#     links changelog entries to their PRs, batches them into release notes,
+#     pushes branch release/<version> and opens a pull request
+#                  |
+#                  v
+#   CI on the release pull request runs every job.
+#                  |  squash merge
+#                  v
+#   CI on the push to main
+#     only the changelog changed, so the tests are skipped
+#                  |  CI succeeded
+#                  v
+#   Release (this workflow, runs after CI on every push to main)
+#     detect -- no new release notes, or already tagged -----> nothing to do
+#       |    -- main moved after preparing, or the commit ---> fail: prepare
+#       |       isn't the merge of the release pull request      the version
+#       v                                                        again
+#     build --------------> publish ------------> github-release
+#     tags the commit       uploads to PyPI,      creates the release and
+#     locally, uv build     skips files already   its tag, which marks the
+#                           uploaded              version as released
+
 on:
   workflow_run:
     workflows: [CI]
     types: [completed]
-    # Releasing from another branch needs it added here too.
+    # Releasing from another branch needs it added here.
     branches: [main]
 
 concurrency:
@@ -30,6 +53,9 @@ jobs:
       && github.event.workflow_run.event == 'push'
       && github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       version: ${{ steps.pending.outputs.version }}
       is-prerelease: ${{ steps.pending.outputs.is-prerelease }}
@@ -72,6 +98,30 @@ jobs:
           echo "release-notes=$release_notes" >> "$GITHUB_OUTPUT"
           echo "Releasing $version" >> "$GITHUB_STEP_SUMMARY"
           cat "$release_notes" >> "$GITHUB_STEP_SUMMARY"
+        # The prepare release PR branch's CI is what tests a release.
+        # This check tests that main has not advanced since the creation of that branch.
+      - name: Check the release matches its pull request
+        if: steps.pending.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          RELEASE_BRANCH: release/${{ steps.pending.outputs.version }}
+          VERSION: ${{ steps.pending.outputs.version }}
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/pulls" \
+            | jq -r --arg sha "$SHA" --arg branch "$RELEASE_BRANCH" \
+              '[.[] | select(.merge_commit_sha == $sha and .head.ref == $branch) | .head.sha][0] // empty')
+          if [[ -z "$head" ]]; then
+            echo "::error::$SHA is not the merge of a pull request from $RELEASE_BRANCH. Run Prepare release for $VERSION again."
+            exit 1
+          fi
+          git fetch --quiet --depth=1 origin "$head"
+          if [[ "$(git rev-parse "$SHA^{tree}")" != "$(git rev-parse "$head^{tree}")" ]]; then
+            echo "::error::$SHA differs from $head, the head of $RELEASE_BRANCH that CI tested: commits reached the branch after $VERSION was prepared. Run Prepare release for $VERSION again. Files that differ:"
+            git diff --name-status "$head" "$SHA"
+            exit 1
+          fi
+          echo "$SHA matches $head, the head of $RELEASE_BRANCH." >> "$GITHUB_STEP_SUMMARY"
       - name: Upload release notes
         if: steps.pending.outputs.version != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
