@@ -11,6 +11,9 @@ from dbt_common.exceptions import DbtRuntimeError
 from .relation_configs import (
     MaterializedViewTrigger,
     MotherDuckMaterializedViewSettings,
+    column_collations,
+    index_signature,
+    strip_trailing_semicolons,
 )
 
 
@@ -114,6 +117,18 @@ class MotherDuckRelation(BaseRelation):
             refresh_key_upstreams=refresh_key_upstreams,
             indexes=indexes,
         )
+
+    @classmethod
+    def column_collations(cls, create_sql: str | None) -> dict[str, str]:
+        return column_collations(create_sql)
+
+    @classmethod
+    def index_signature(cls, columns: Any, unique: Any) -> str:
+        return index_signature(columns, unique)
+
+    @classmethod
+    def strip_mv_sql(cls, sql: str) -> str:
+        return strip_trailing_semicolons(sql)
 
     @classmethod
     def parse_mv_trigger_name(cls, trigger_name: str) -> MaterializedViewTrigger | None:

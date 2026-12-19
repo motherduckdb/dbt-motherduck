@@ -1,5 +1,6 @@
 # SQL helpers and staging hooks adapted from dbt-duckdb commit
 # acdab5dfc85715572bbf43fcf2b318a5ed1bfa16, dbt/adapters/duckdb/impl.py.
+import dataclasses
 from collections import defaultdict
 from datetime import date
 from threading import Lock, RLock
@@ -36,6 +37,20 @@ from dbt.adapters.motherduck.flights import (
     unsupported_submission_message,
 )
 from dbt.adapters.motherduck.relation import MotherDuckRelation
+from dbt.adapters.motherduck.relation_configs import MaterializedViewTrigger
+
+
+def _sql_string(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+@dataclasses.dataclass
+class _ModelHookContext:
+    """What pre_model_hook set up, for post_model_hook to clean up: the staging table of an
+    incremental model or snapshot, and the materialized view writer locks it holds."""
+
+    staging: MotherDuckRelation | None = None
+    mv_writer_locks: list = dataclasses.field(default_factory=list)
 
 
 class MotherDuckAdapter(SQLAdapter):
@@ -82,10 +97,13 @@ class MotherDuckAdapter(SQLAdapter):
         self._supports_triggers: bool | None = None
         self._mv_triggers_exist: bool | None = None
         self._mv_trigger_state_lock = RLock()
-        # upstream relation -> the merge materialized_view that put MERGE triggers on it
-        # during this invocation (see claim_mv_merge_upstream)
-        self._mv_merge_claims: dict[str, str] = {}
+        # upstream relation -> (merge materialized_view, its node id, its database, its
+        # trigger prefix), see claim_mv_merge_upstreams
+        self._mv_merge_claims: dict[str, tuple[str, str, str, str]] = {}
         self._mv_merge_claims_lock = Lock()
+        # materialized view trigger prefix -> lock, see _acquire_mv_writer_locks
+        self._mv_writer_locks: dict[str, Lock] = {}
+        self._mv_writer_locks_lock = Lock()
 
     @classmethod
     def date_function(cls):
@@ -95,18 +113,30 @@ class MotherDuckAdapter(SQLAdapter):
         return ["append", "delete+insert", "merge", "microbatch"]
 
     def pre_model_hook(self, config):
-        if config.model.get_materialization() not in ("incremental", "snapshot"):
+        model = getattr(config, "model", None)
+        if model is None:
+            return None
+        mv_writer_locks = self._acquire_mv_writer_locks(model)
+        try:
+            staging = self._prepare_staging(model)
+        except BaseException:
+            self._release_locks(mv_writer_locks)
+            raise
+        return _ModelHookContext(staging=staging, mv_writer_locks=mv_writer_locks)
+
+    def _prepare_staging(self, model):
+        if model.get_materialization() not in ("incremental", "snapshot"):
             return None
         relation = self.Relation.create(
-            database=config.model.database,
-            schema=config.model.schema,
-            identifier=config.model.alias,
+            database=model.database,
+            schema=model.schema,
+            identifier=model.alias,
             type="table",
         )
         path = self.get_temp_relation_path(
             relation,
-            config.model.config.meta.get("temp_schema_name", "dbt_temp"),
-            self.batch_id_for_model(config.model),
+            model.config.meta.get("temp_schema_name", "dbt_temp"),
+            self.batch_id_for_model(model),
         )
         staging = relation.incorporate(path=path)
         # Concurrent CREATE SCHEMA transactions conflict even with IF NOT EXISTS.
@@ -119,18 +149,33 @@ class MotherDuckAdapter(SQLAdapter):
         return staging
 
     def post_model_hook(self, config, context):
-        if context is not None and not self.connections.invocation_canceled.is_set():  # pyright: ignore[reportAttributeAccessIssue]
+        try:
+            self._drop_staging(context.staging if context is not None else None)
+        finally:
+            model = getattr(config, "model", None)
+            if model is not None:
+                self._release_mv_merge_claims(getattr(model, "unique_id", ""))
+            if context is not None:
+                self._release_locks(context.mv_writer_locks)
+
+    def _drop_staging(self, staging):
+        if staging is not None and not self.connections.invocation_canceled.is_set():  # pyright: ignore[reportAttributeAccessIssue]
             try:
                 # A Jinja failure can leave the model transaction open.
                 self.connections.rollback_if_open()
                 # Broken sessions need reconnecting before cleanup.
                 self.connections.open(self.connections.get_thread_connection())
-                self.drop_relation(context)
+                self.drop_relation(staging)
             except DbtDatabaseError as exc:
                 # dbt calls this hook from finally; preserve the materialization's outcome.
                 AdapterLogger("MotherDuck").warning(
-                    f"Could not clean up temporary table {context}: {exc}. "
+                    f"Could not clean up temporary table {staging}: {exc}. "
                 )
+
+    @staticmethod
+    def _release_locks(locks):
+        for lock in reversed(locks):
+            lock.release()
 
     @available
     def commit_if_has_connection(self):
@@ -400,21 +445,144 @@ class MotherDuckAdapter(SQLAdapter):
         return ""
 
     @available
-    def claim_mv_merge_upstream(
-        self, upstream: str, materialized_view: str
-    ) -> str | None:
-        """Claim `upstream` for the MERGE triggers of `materialized_view` in this run.
+    def claim_mv_merge_upstreams(
+        self,
+        upstreams: list[str],
+        materialized_view: str,
+        node_id: str = "",
+        database: str = "",
+        trigger_prefix: str = "",
+    ) -> list[str] | None:
+        """Claim all of a merge view's upstreams for its MERGE triggers in this run, or none
+        of them: returns [upstream, holder] for the first one another view holds, else None.
 
         DuckDB 2.0.x fails every write to a table with two MERGE triggers for the same event,
         and dbt doesn't detect the version, so one table carries MERGE triggers from only one
-        materialized view. Views built concurrently can't see each other's uncommitted triggers, so the threads
-        of one dbt invocation coordinate here instead: the first view to claim an upstream
-        keeps it. Returns None when the claim succeeds (or the view already holds it), else
-        the view that holds it.
+        materialized view. Views built concurrently can't see each other's uncommitted
+        triggers, so the threads of one dbt invocation coordinate here instead. Claiming all
+        upstreams at once means two views over the same upstreams in another order can't each
+        take one and both be refused. When the claiming model finishes, the claim is kept if
+        the view's MERGE triggers were committed, else released (see
+        _release_mv_merge_claims).
         """
         with self._mv_merge_claims_lock:
-            holder = self._mv_merge_claims.setdefault(upstream, materialized_view)
-        return None if holder == materialized_view else holder
+            for upstream in sorted(upstreams):
+                holder = self._mv_merge_claims.get(upstream)
+                if holder and holder[0] != materialized_view:
+                    return [upstream, holder[0]]
+            for upstream in upstreams:
+                self._mv_merge_claims[upstream] = (
+                    materialized_view,
+                    node_id,
+                    database,
+                    trigger_prefix,
+                )
+        return None
+
+    def _release_mv_merge_claims(self, node_id: str) -> None:
+        """Release the model's claims if it failed, keep them if its MERGE triggers were
+        committed. A view built later in the run can have a transaction snapshot from before
+        that commit, so its catalog check would miss these triggers; the claim still refuses
+        it."""
+        with self._mv_merge_claims_lock:
+            held = [(u, c) for u, c in self._mv_merge_claims.items() if c[1] == node_id]
+        if not held:
+            return
+        _, _, database, prefix = held[0][1]
+        if prefix and self._mv_merge_triggers_committed(database, prefix):
+            return
+        with self._mv_merge_claims_lock:
+            for upstream, claim in held:
+                if self._mv_merge_claims.get(upstream) == claim:
+                    del self._mv_merge_claims[upstream]
+
+    def _mv_merge_triggers_committed(self, database: str, prefix: str) -> bool:
+        """Whether the view with this trigger prefix has committed MERGE triggers. Runs after
+        the model: a transaction still open then means the model failed before its commit
+        (its own uncommitted triggers would show), and a failed query means the same."""
+        connection = self.connections.get_if_exists()
+        if connection is None or connection.transaction_open:
+            return False
+        try:
+            _, table = self.execute(
+                "SELECT trigger_name FROM duckdb_triggers() "
+                f"WHERE lower(database_name) = lower({_sql_string(database)}) "
+                f"AND starts_with(lower(trigger_name), lower({_sql_string(prefix)}))",
+                fetch=True,
+            )
+        except Exception:
+            return False
+        for (name,) in table.rows:
+            trigger = MaterializedViewTrigger.parse(name)
+            if trigger and trigger.op == "merge":
+                return True
+        return False
+
+    def _watching_mv_prefixes(self, model) -> list[str]:
+        """The trigger prefixes ('dbt_mv:<schema>:<view>:') of the materialized views whose
+        triggers are on this model's table."""
+        database = getattr(model, "database", None)
+        schema = getattr(model, "schema", None)
+        identifier = getattr(model, "alias", None) or getattr(model, "name", None)
+        if not (database and schema and identifier):
+            return []
+        if not self.mv_triggers_may_exist():
+            return []
+        _, table = self.execute(
+            "SELECT DISTINCT trigger_name FROM duckdb_triggers() "
+            f"WHERE lower(database_name) = lower({_sql_string(database)}) "
+            f"AND lower(schema_name) = lower({_sql_string(schema)}) "
+            f"AND lower(table_name) = lower({_sql_string(identifier)}) "
+            "AND starts_with(trigger_name, 'dbt_mv:')",
+            fetch=True,
+        )
+        prefixes = set()
+        for (name,) in table.rows:
+            trigger = MaterializedViewTrigger.parse(name)
+            if trigger:
+                prefixes.add(trigger.prefix.lower())
+        return sorted(prefixes)
+
+    def _acquire_mv_writer_locks(self, model) -> list[Lock]:
+        """A write to a table that materialized views watch rewrites those views' rows in the
+        same transaction, so two models writing upstreams of one view in parallel conflict
+        ("Conflict on tuple deletion"). Take a lock per watching view, in sorted order so two
+        models never wait on each other. Released by post_model_hook."""
+        if getattr(model, "resource_type", None) in ("test", "unit_test"):
+            return []
+        prefixes = self._watching_mv_prefixes(model)
+        with self._mv_writer_locks_lock:
+            locks = [self._mv_writer_locks.setdefault(p, Lock()) for p in prefixes]
+        acquired: list[Lock] = []
+        try:
+            for lock in locks:
+                lock.acquire()
+                acquired.append(lock)
+        except BaseException:
+            self._release_locks(acquired)
+            raise
+        return acquired
+
+    @available
+    def ensure_transaction(self) -> str:
+        """Open a transaction on this thread's connection if none is open, so a reload in
+        place or a trigger swap rolls back as a whole if it fails, even where nothing else
+        has opened one (a Python model's Flight runs outside the worker's transaction). The
+        materialization's commit closes it."""
+        connection = self.connections.get_thread_connection()
+        if not connection.transaction_open:
+            self.connections.begin()
+        return ""
+
+    @available
+    def deferral_args(self) -> dict[str, bool]:
+        """--defer and --favor-state, which Jinja's `flags` doesn't expose. A materialized
+        view mirrors ref()'s deferral for upstreams it reaches through ephemeral models."""
+        args = getattr(self.config, "args", None)
+        return {
+            "defer": bool(getattr(args, "defer", False)),
+            "favor_state": bool(getattr(args, "favor_state", False)),
+        }
 
     @available
     def require_triggers(self, feature: str) -> None:

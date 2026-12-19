@@ -45,15 +45,13 @@
   {% endif %}
 
   -- cleanup
-  {% if existing_relation is not none %}
-      {#-- Drop indexes before renaming to avoid dependency errors --#}
-      {% do drop_indexes_on_relation(existing_relation) %}
-  {% endif %}
-
-  {#-- A table with materialized_view triggers can't be renamed; it may be reloaded in place instead --#}
+  {#-- A table with materialized_view triggers can't be renamed; it may be reloaded in place
+       instead, which keeps the table's indexes --#}
   {% set reloaded_in_place = motherduck__mv_prepare_replace(existing_relation, intermediate_relation) %}
   {% if not reloaded_in_place %}
     {% if existing_relation is not none %}
+      {#-- Drop indexes before renaming to avoid dependency errors --#}
+      {% do drop_indexes_on_relation(existing_relation) %}
       {{ adapter.rename_relation(existing_relation, backup_relation) }}
     {% endif %}
     {{ adapter.rename_relation(intermediate_relation, target_relation) }}

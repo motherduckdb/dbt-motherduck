@@ -37,12 +37,23 @@
      '<definition hash>-<settings hash>', goes in the trigger names. --#}
 {% macro motherduck__mv_desired_state(mv_relation, quiet=false) %}
   {% do adapter.require_triggers("The materialized_view materialization") %}
+  {#-- The header would apply to the initial build but not to the refreshes the triggers run --#}
+  {% if config.get('sql_header') %}
+    {% do exceptions.raise_compiler_error("materialized_view " ~ mv_relation ~ ": sql_header isn't supported, since the triggers that refresh the view run the model SQL without it. Move the setup into the model SQL, or use a table materialization.") %}
+  {% endif %}
   {%- set settings = api.Relation.materialized_view_settings(
         motherduck__mv_config('refresh'), motherduck__mv_config('refresh_key'),
         motherduck__mv_config('refresh_strategy'), motherduck__mv_config('refresh_key_upstreams'),
         config.get('indexes')) -%}
   {%- set upstream_info = motherduck__mv_upstream_relations(model, mv_relation) -%}
   {%- set keyed_upstreams = motherduck__mv_keyed_upstreams(mv_relation, upstream_info, settings, quiet) -%}
+  {%- if not quiet -%}
+    {%- for upstream in upstream_info['relations'] if upstream.render() in keyed_upstreams -%}
+      {%- if motherduck__mv_has_key_constraint(upstream) -%}
+        {%- do exceptions.warn("materialized_view " ~ mv_relation ~ ": DuckDB rejects INSERT ... ON CONFLICT DO UPDATE and INSERT OR REPLACE on " ~ upstream ~ " while it has the keyed (REFERENCING) triggers this view adds. Upsert into it with MERGE, or set refresh_key_upstreams so it isn't keyed.") -%}
+      {%- endif -%}
+    {%- endfor -%}
+  {%- endif -%}
   {{ return(settings.with_definition(motherduck__mv_strip_sql(compiled_code), upstream_info['relations'], keyed_upstreams)) }}
 {% endmacro %}
 
@@ -66,7 +77,8 @@
 
 {#-- The columns `sql` returns, as DESCRIBE reports them: [{'name', 'dtype'}]. --#}
 {% macro motherduck__mv_query_columns(sql) %}
-  {% call statement('mv_query_columns', fetch_result=True) %}
+  {#-- auto_begin=False: a lookup must not open a transaction (see drop_indexes_on_relation) --#}
+  {% call statement('mv_query_columns', fetch_result=True, auto_begin=False) %}
     select column_name, column_type from (describe select * from (
 {{ sql }}
     ) as __dbt_mv_columns)
@@ -163,27 +175,28 @@ from (select 1 from {{ target_relation }} group by {{ quoted | join(', ') }} hav
   {% if refresh_strategy != 'merge' %}
     {{ return(none) }}
   {% endif %}
+  {% set own_prefix = motherduck__mv_trigger_prefix(mv_relation) | lower %}
   {% for upstream in upstreams %}
     {% set others = [] %}
-    {% for t in motherduck__get_mv_triggers_on(upstream) if t['op'] == 'merge' and t['prefix'] != motherduck__mv_trigger_prefix(mv_relation) %}
+    {% for t in motherduck__get_mv_triggers_on(upstream) if t['op'] == 'merge' and (t['prefix'] or '') | lower != own_prefix %}
       {% do others.append(t['mv_name']) %}
     {% endfor %}
-    {% set in_this_run = false %}
-    {% if not others %}
-      {% set holder = adapter.claim_mv_merge_upstream(upstream.render(), mv_relation.render()) %}
-      {% if holder %}
-        {% do others.append(holder) %}
-        {% set in_this_run = true %}
-      {% endif %}
-    {% endif %}
     {% if others %}
-      {% set message = "materialized_view " ~ mv_relation ~ ": refresh_strategy='merge' can't share upstream " ~ upstream ~ " with the merge materialized view(s) " ~ (others | unique | sort | join(', ')) ~ ". DuckDB 2.0.x fails every write to a table with two MERGE triggers for the same event. Use refresh_strategy='delete+insert' (the default) for this view." %}
-      {% if in_this_run %}
-        {% set message = message ~ " (That view is being built by this dbt run.)" %}
-      {% endif %}
-      {% do exceptions.raise_compiler_error(message) %}
+      {% do exceptions.raise_compiler_error(motherduck__mv_merge_conflict_message(mv_relation, upstream, others)) %}
     {% endif %}
   {% endfor %}
+  {#-- All upstreams at once: claimed one by one, two views with the same upstreams in
+       another order could each take one and both be refused. Claims of views that were
+       committed are kept for the run: a later build's snapshot can predate that commit, so
+       its catalog check above would miss their triggers. --#}
+  {% set conflict = adapter.claim_mv_merge_upstreams(upstreams | map('string') | list, mv_relation.render(), model.unique_id, mv_relation.database, motherduck__mv_trigger_prefix(mv_relation)) %}
+  {% if conflict %}
+    {% do exceptions.raise_compiler_error(motherduck__mv_merge_conflict_message(mv_relation, conflict[0], [conflict[1]]) ~ " (That view is built by this dbt run.)") %}
+  {% endif %}
+{% endmacro %}
+
+{% macro motherduck__mv_merge_conflict_message(mv_relation, upstream, others) %}
+  {{ return("materialized_view " ~ mv_relation ~ ": refresh_strategy='merge' can't share upstream " ~ upstream ~ " with the merge materialized view(s) " ~ (others | unique | sort | join(', ')) ~ ". DuckDB 2.0.x fails every write to a table with two MERGE triggers for the same event. Use refresh_strategy='delete+insert' (the default) for this view.") }}
 {% endmacro %}
 
 {% macro motherduck__mv_validate_refresh_key(relation, columns, refresh_key) %}
@@ -198,7 +211,7 @@ from (select 1 from {{ target_relation }} group by {{ quoted | join(', ') }} hav
 
 {#-- A trailing ';' would end the trigger statement the SQL is embedded in --#}
 {% macro motherduck__mv_strip_sql(sql) %}
-  {{ return(modules.re.sub('(;(\\s|--[^\\n]*)*)+$', '', sql | trim) | trim) }}
+  {{ return(api.Relation.strip_mv_sql(sql)) }}
 {% endmacro %}
 
 {#-- The rendered upstream relations that get keyed triggers. --#}
@@ -269,14 +282,30 @@ from (select 1 from {{ target_relation }} group by {{ quoted | join(', ') }} hav
         {% elif materialized == 'materialized_view' %}
           {% do exceptions.raise_compiler_error("materialized_view " ~ mv_relation ~ " depends on " ~ label ~ ", which is also a materialized_view. Chaining isn't supported (among other things, DuckDB rejects a trigger that MERGEs into a table that has triggers of its own).") %}
         {% else %}
-          {% set identifier = node.identifier if node.resource_type == 'source' else (node.alias or node.name) %}
-          {% if (node.database or '') | lower != (mv_relation.database or '') | lower %}
-            {% do exceptions.raise_compiler_error("materialized_view " ~ mv_relation ~ " depends on " ~ label ~ " in database '" ~ node.database ~ "', but DuckDB triggers can't reach across databases. Move it into '" ~ mv_relation.database ~ "' or use a table materialization.") %}
+          {#-- ref() honours --defer / --favor-state. A view whose SQL reads a deferred
+               (other environment's) table would need triggers on that table, which then
+               outlive this environment, so that's refused. --#}
+          {% set target = motherduck__mv_resolved_upstream(node) %}
+          {#-- Before get_relation, which would match a same-named table and drop the location --#}
+          {% if target.external %}
+            {% do exceptions.raise_compiler_error("materialized_view " ~ mv_relation ~ " depends on " ~ label ~ ", which reads an external location (" ~ target.external ~ "). DuckDB triggers only fire on tables; load it into a table model, or use a table materialization here.") %}
           {% endif %}
-          {% set relation = adapter.get_relation(database=node.database, schema=node.schema, identifier=identifier) %}
+          {% set own_identifier = node.identifier if node.resource_type == 'source' else (node.alias or node.name) %}
+          {% set resolved_to = ((target.database or '') ~ '.' ~ (target.schema or '') ~ '.' ~ (target.identifier or '')) | lower %}
+          {% if resolved_to != ((node.database or '') ~ '.' ~ (node.schema or '') ~ '.' ~ (own_identifier or '')) | lower %}
+            {% do exceptions.raise_compiler_error("materialized_view " ~ mv_relation ~ " depends on " ~ label ~ ", which this run resolves to " ~ target ~ " (deferred, e.g. --defer / --favor-state) rather than its own location. The view's triggers would go on that other environment's table, so build " ~ node.name ~ " in this target first, or run without deferring it.") %}
+          {% endif %}
+          {% set identifier = target.identifier %}
+          {% if (target.database or '') | lower != (mv_relation.database or '') | lower %}
+            {% do exceptions.raise_compiler_error("materialized_view " ~ mv_relation ~ " depends on " ~ label ~ " in database '" ~ target.database ~ "', but DuckDB triggers can't reach across databases. Move it into '" ~ mv_relation.database ~ "' or use a table materialization.") %}
+          {% endif %}
+          {% set relation = adapter.get_relation(database=target.database, schema=target.schema, identifier=identifier) %}
           {% if relation is none %}
-            {% do exceptions.raise_compiler_error("materialized_view " ~ mv_relation ~ " depends on " ~ label ~ ", which isn't a table in database '" ~ node.database ~ "'. Triggers can only watch tables (not files, external locations or other catalogs). Build it first, or use a table materialization.") %}
-          {% elif not (relation.is_table or relation.is_materialized_view) %}
+            {% do exceptions.raise_compiler_error("materialized_view " ~ mv_relation ~ " depends on " ~ label ~ ", which isn't a table in database '" ~ target.database ~ "'. Triggers can only watch tables (not files, external locations or other catalogs). Build it first, or use a table materialization.") %}
+          {% elif relation.is_materialized_view %}
+            {#-- Also catches a source() over another view's table --#}
+            {% do exceptions.raise_compiler_error("materialized_view " ~ mv_relation ~ " depends on " ~ label ~ ", whose table " ~ relation ~ " is a materialized_view. Chaining isn't supported (among other things, DuckDB rejects a trigger that MERGEs into a table that has triggers of its own).") %}
+          {% elif not relation.is_table %}
             {% do exceptions.raise_compiler_error("materialized_view " ~ mv_relation ~ " depends on " ~ label ~ ", which is a " ~ relation.type ~ ". DuckDB triggers only fire on tables; materialize it as a table or incremental model, or use a table materialization here.") %}
           {% endif %}
           {% if relation.render() not in state['rendered'] %}
@@ -295,6 +324,44 @@ from (select 1 from {{ target_relation }} group by {{ quoted | join(', ') }} hav
       {% endif %}
     {% endif %}
   {% endfor %}
+{% endmacro %}
+
+{#-- The relation the model's ref() / source() renders for `node`. ref() only resolves the
+     model's direct dependencies; for upstreams reached through an ephemeral model, its
+     deferral logic is mirrored below. --#}
+{% macro motherduck__mv_resolved_upstream(node) %}
+  {% if node.resource_type == 'source' %}
+    {{ return(source(node.source_name, node.name)) }}
+  {% elif node.unique_id in model.depends_on.nodes %}
+    {% if node.get('version') is not none %}
+      {{ return(ref(node.package_name, node.name, v=node.get('version'))) }}
+    {% endif %}
+    {{ return(ref(node.package_name, node.name)) }}
+  {% endif %}
+  {#-- Reached through an ephemeral model, so ref() can't be called here. Mirror its deferral:
+       the deferred relation is used when the node is favored from state, or isn't built
+       in this target. --#}
+  {% set own = api.Relation.create(database=node.database, schema=node.schema, identifier=node.alias or node.name) %}
+  {% set deferred = node.get('defer_relation') %}
+  {% set deferral = adapter.deferral_args() %}
+  {% if deferred and deferral['defer'] and (
+       (deferral['favor_state'] and node.unique_id not in selected_resources)
+       or adapter.get_relation(database=own.database, schema=own.schema, identifier=own.identifier) is none) %}
+    {{ return(api.Relation.create(database=deferred['database'], schema=deferred['schema'], identifier=deferred['alias'] or deferred['name'])) }}
+  {% endif %}
+  {{ return(own) }}
+{% endmacro %}
+
+{#-- Whether `relation` has a PRIMARY KEY or UNIQUE constraint. --#}
+{% macro motherduck__mv_has_key_constraint(relation) %}
+  {% call statement('mv_key_constraints', fetch_result=True, auto_begin=False) %}
+    select count(*) from duckdb_constraints()
+    where constraint_type in ('PRIMARY KEY', 'UNIQUE')
+      and lower(database_name) = lower({{ motherduck__mv_sql_string(relation.database) }})
+      and lower(schema_name) = lower({{ motherduck__mv_sql_string(relation.schema) }})
+      and lower(table_name) = lower({{ motherduck__mv_sql_string(relation.identifier) }})
+  {% endcall %}
+  {{ return(load_result('mv_key_constraints').table[0][0] > 0) }}
 {% endmacro %}
 
 {% macro motherduck__mv_relation_has_columns(relation, column_names) %}
@@ -397,6 +464,21 @@ where exists (
 {%- endif %}
 {%- endmacro %}
 
+{#-- Whether a matched row's values changed. VARCHAR values compare with the binary (C)
+     collation: under a NOCASE column or session collation 'basic' equals 'Basic', and the
+     update would be skipped. --#}
+{% macro motherduck__mv_changed_sql(value_cols, columns) -%}
+  {%- set varchar = [] -%}
+  {%- for c in columns if (c.dtype or '') | upper == 'VARCHAR' -%}{%- do varchar.append(adapter.quote(c.name)) -%}{%- endfor -%}
+  {%- set mv = [] -%}{%- set src = [] -%}
+  {%- for c in value_cols -%}
+    {%- set suffix = ' collate c' if c in varchar else '' -%}
+    {%- do mv.append('__dbt_mv.' ~ c ~ suffix) -%}
+    {%- do src.append('__dbt_src.' ~ c ~ suffix) -%}
+  {%- endfor -%}
+({{ mv | join(', ') }}) is distinct from ({{ src | join(', ') }})
+{%- endmacro %}
+
 {#-- Without a key, ON FALSE replaces every row: matching on all columns would collapse
      duplicate rows. --#}
 {% macro motherduck__mv_full_refresh_sql(mv_relation, sql, columns, refresh_key) -%}
@@ -412,7 +494,7 @@ using (
 {% if refresh_key -%}
 on {% for key in refresh_key %}__dbt_mv.{{ adapter.quote(key) }} is not distinct from __dbt_src.{{ adapter.quote(key) }}{% if not loop.last %} and {% endif %}{% endfor %}
 {% if value_cols -%}
-when matched and ({% for c in value_cols %}__dbt_mv.{{ c }}{% if not loop.last %}, {% endif %}{% endfor %}) is distinct from ({% for c in value_cols %}__dbt_src.{{ c }}{% if not loop.last %}, {% endif %}{% endfor %})
+when matched and {{ motherduck__mv_changed_sql(value_cols, columns) }}
   then update set {% for c in value_cols %}{{ c }} = __dbt_src.{{ c }}{% if not loop.last %}, {% endif %}{% endfor %}
 {% endif -%}
 {%- else -%}
@@ -447,7 +529,7 @@ using (
 on {% for k in quoted_keys %}__dbt_mv.{{ k }} is not distinct from __dbt_src.__dbt_key_{{ loop.index }}{% if not loop.last %} and {% endif %}{% endfor %}
 when matched and __dbt_src.__dbt_mv_present is null then delete
 {% if value_cols -%}
-when matched and ({% for c in value_cols %}__dbt_mv.{{ c }}{% if not loop.last %}, {% endif %}{% endfor %}) is distinct from ({% for c in value_cols %}__dbt_src.{{ c }}{% if not loop.last %}, {% endif %}{% endfor %})
+when matched and {{ motherduck__mv_changed_sql(value_cols, columns) }}
   then update set {% for c in value_cols %}{{ c }} = __dbt_src.{{ c }}{% if not loop.last %}, {% endif %}{% endfor %}
 {% endif -%}
 when not matched and __dbt_src.__dbt_mv_present then insert ({{ all_cols | join(', ') }}) values ({% for c in all_cols %}__dbt_src.{{ c }}{% if not loop.last %}, {% endif %}{% endfor %})
@@ -470,10 +552,12 @@ when not matched and __dbt_src.__dbt_mv_present then insert ({{ all_cols | join(
 {% macro motherduck__mv_triggers_for_where(mv_relation) %}
   {% set legacy = [] %}
   {% for event in motherduck__mv_trigger_events() %}
-    {% do legacy.append(motherduck__mv_sql_string('dbt_mv__' ~ mv_relation.schema ~ '__' ~ mv_relation.identifier ~ '__' ~ event)) %}
+    {% do legacy.append(motherduck__mv_sql_string(('dbt_mv__' ~ mv_relation.schema ~ '__' ~ mv_relation.identifier ~ '__' ~ event) | lower)) %}
   {% endfor %}
-  {{ return("(starts_with(trigger_name, " ~ motherduck__mv_sql_string(motherduck__mv_trigger_prefix(mv_relation))
-            ~ ") or trigger_name in (" ~ legacy | join(', ') ~ "))") }}
+  {#-- Lowercased: trigger names are case-insensitive in DuckDB, and the configured schema or
+       alias can differ in case from the catalog's when quoting is off --#}
+  {{ return("(starts_with(lower(trigger_name), " ~ motherduck__mv_sql_string(motherduck__mv_trigger_prefix(mv_relation) | lower)
+            ~ ") or lower(trigger_name) in (" ~ legacy | join(', ') ~ "))") }}
 {% endmacro %}
 
 {% macro motherduck__get_mv_triggers_on(relation) %}
@@ -492,11 +576,12 @@ when not matched and __dbt_src.__dbt_mv_present then insert ({{ all_cols | join(
   {% if relation is none or not adapter.mv_triggers_may_exist() %}{{ return({'for': [], 'on': []}) }}{% endif %}
   {% set rows = motherduck__mv_query_triggers(relation.database,
        "(" ~ motherduck__mv_triggers_for_where(relation) ~ " or " ~ motherduck__mv_triggers_on_where(relation) ~ ")") %}
-  {% set prefix = motherduck__mv_trigger_prefix(relation) %}
-  {% set legacy_prefix = 'dbt_mv__' ~ relation.schema ~ '__' ~ relation.identifier ~ '__' %}
+  {% set prefix = motherduck__mv_trigger_prefix(relation) | lower %}
+  {% set legacy_prefix = ('dbt_mv__' ~ relation.schema ~ '__' ~ relation.identifier ~ '__') | lower %}
   {% set result = {'for': [], 'on': []} %}
   {% for t in rows %}
-    {% if t['trigger_name'].startswith(prefix) or (t['prefix'] is none and t['trigger_name'].startswith(legacy_prefix)) %}
+    {% set name = t['trigger_name'] | lower %}
+    {% if name.startswith(prefix) or (t['prefix'] is none and name.startswith(legacy_prefix)) %}
       {% do result['for'].append(t) %}
     {% else %}
       {% do result['on'].append(t) %}
@@ -509,7 +594,7 @@ when not matched and __dbt_src.__dbt_mv_present then insert ({{ all_cols | join(
   {% if not triggers %}{{ return([]) }}{% endif %}
   {% set conditions = [] %}
   {% for prefix in triggers | map(attribute='prefix') | unique %}
-    {% do conditions.append("starts_with(trigger_name, " ~ motherduck__mv_sql_string(prefix) ~ ")") %}
+    {% do conditions.append("starts_with(lower(trigger_name), " ~ motherduck__mv_sql_string(prefix | lower) ~ ")") %}
   {% endfor %}
   {{ return(motherduck__mv_query_triggers(database, "(" ~ conditions | join(" or ") ~ ")")) }}
 {% endmacro %}
@@ -521,9 +606,9 @@ when not matched and __dbt_src.__dbt_mv_present then insert ({{ all_cols | join(
   exists (
     select 1 from duckdb_triggers() __dbt_mv_t
     where __dbt_mv_t.database_name = {{ database_col }}
-      and starts_with(__dbt_mv_t.trigger_name,
-        'dbt_mv:' || replace(replace({{ schema_col }}, '%', '%25'), ':', '%3A')
-        || ':' || replace(replace({{ table_col }}, '%', '%25'), ':', '%3A') || ':')
+      and starts_with(lower(__dbt_mv_t.trigger_name),
+        lower('dbt_mv:' || replace(replace({{ schema_col }}, '%', '%25'), ':', '%3A')
+        || ':' || replace(replace({{ table_col }}, '%', '%25'), ':', '%3A') || ':'))
   )
 {%- endmacro %}
 
@@ -533,7 +618,9 @@ when not matched and __dbt_src.__dbt_mv_present then insert ({{ all_cols | join(
 
 {#-- Legacy-named rows carry none for the fields parsed from the name. --#}
 {% macro motherduck__mv_query_triggers(database, where) %}
-  {% call statement('get_mv_triggers', fetch_result=True) %}
+  {#-- auto_begin=False: a lookup after the model's commit (dbt drops the backup then) must
+       not open a transaction that the connection's release rolls back --#}
+  {% call statement('get_mv_triggers', fetch_result=True, auto_begin=False) %}
     select trigger_name, database_name, schema_name, table_name
     from duckdb_triggers()
     where lower(database_name) = lower({{ motherduck__mv_sql_string(database) }})
@@ -566,7 +653,8 @@ drop trigger if exists {{ adapter.quote(t['trigger_name']) }} on {{ api.Relation
 
 {% macro motherduck__drop_mv_triggers(triggers) %}
   {% if triggers %}
-    {% call statement('drop_mv_triggers') -%}
+    {#-- Joins the model's transaction when one is open, else commits by itself --#}
+    {% call statement('drop_mv_triggers', auto_begin=False) -%}
       {{ motherduck__mv_drop_triggers_sql(triggers) }}
     {%- endcall %}
   {% endif %}
@@ -588,6 +676,11 @@ drop trigger if exists {{ adapter.quote(t['trigger_name']) }} on {{ api.Relation
   {% endif %}
 
   {% set found = motherduck__mv_triggers_for_and_on(existing_relation) %}
+  {#-- The trigger drops and the reload below don't open a transaction themselves; they must
+       roll back together if the build fails --#}
+  {% if found['for'] or found['on'] %}
+    {% do adapter.ensure_transaction() %}
+  {% endif %}
   {% do motherduck__drop_mv_triggers(found['for']) %}
 
   {% set triggers = found['on'] %}
@@ -599,7 +692,7 @@ drop trigger if exists {{ adapter.quote(t['trigger_name']) }} on {{ api.Relation
   {% set incompatible = [] %}
   {% for name, column in old['columns'].items() %}
     {% set match = new['columns'].get(name) %}
-    {% if match is none or (match['data_type'], match['default'], match['nullable']) != (column['data_type'], column['default'], column['nullable']) %}
+    {% if match is none or (match['data_type'], match['default'], match['nullable'], match['collation']) != (column['data_type'], column['default'], column['nullable'], column['collation']) %}
       {% do incompatible.append(column['name']) %}
     {% endif %}
   {% endfor %}
@@ -609,14 +702,21 @@ drop trigger if exists {{ adapter.quote(t['trigger_name']) }} on {{ api.Relation
   {#-- DELETE fails while a foreign key references the rows --#}
   {% set fk_dependents = motherduck__mv_foreign_key_dependents(existing_relation) %}
 
+  {#-- A new UNIQUE index has to be built on the current rows (built after the DELETE, the
+       deleted rows still count until commit), so it must already hold for them --#}
+  {% set index_plan = motherduck__mv_index_plan(existing_relation) %}
+  {% set violated = motherduck__mv_violated_unique_indexes(existing_relation, index_plan['create'], old['columns']) %}
+
   {% if fk_dependents %}
     {% set reason = existing_relation ~ " is referenced by a foreign key from " ~ (fk_dependents | join(', ')) ~ ", so it can't be reloaded in place" %}
   {% elif incompatible %}
-    {% set reason = "The column(s) " ~ (incompatible | sort | join(', ')) ~ " of " ~ existing_relation ~ " were dropped or changed type, default or nullability" %}
+    {% set reason = "The column(s) " ~ (incompatible | sort | join(', ')) ~ " of " ~ existing_relation ~ " were dropped or changed type, collation, default or nullability" %}
   {% elif old['constraints'] != new['constraints'] %}
     {% set reason = "The constraints of " ~ existing_relation ~ " changed" %}
   {% elif layout_configured %}
     {% set reason = existing_relation ~ " configures DuckLake partitioning or sort order, so it is rebuilt rather than reloaded" %}
+  {% elif violated %}
+    {% set reason = "The current rows of " ~ existing_relation ~ " have duplicates for the new unique index on (" ~ violated[0] | join(', ') ~ "), so it is rebuilt rather than reloaded" %}
   {% else %}
     {% set reason = none %}
   {% endif %}
@@ -627,24 +727,95 @@ drop trigger if exists {{ adapter.quote(t['trigger_name']) }} on {{ api.Relation
 
   {{ log("Reloading " ~ existing_relation ~ " in place so its triggers refresh the materialized view(s) " ~ mv_names, info=True) }}
   {% for name, column in new['columns'].items() if name not in old['columns'] %}
-    {% call statement('mv_reload_add_column') -%}
+    {% call statement('mv_reload_add_column', auto_begin=False) -%}
       alter table {{ existing_relation }} add column {{ adapter.quote(column['name']) }} {{ column['data_type'] }}
+      {%- if column['collation'] %} collate {{ column['collation'] }}{% endif %}
       {%- if column['default'] is not none %} default {{ column['default'] }}{% endif %}
     {%- endcall %}
   {% endfor %}
-  {% call statement('mv_reload_delete') -%}
+  {#-- After the new columns exist, before the rows are replaced --#}
+  {% do motherduck__mv_apply_index_plan(existing_relation, index_plan) %}
+  {% call statement('mv_reload_delete', auto_begin=False) -%}
     delete from {{ existing_relation }}
   {%- endcall %}
-  {% call statement('mv_reload_insert') -%}
+  {% call statement('mv_reload_insert', auto_begin=False) -%}
     insert into {{ existing_relation }} by name select * from {{ intermediate_relation }}
   {%- endcall %}
   {{ return(true) }}
 {% endmacro %}
 
+{#-- For a reload: the dbt-created indexes the model no longer configures ('drop', names) and
+     the configured indexes the table lacks ('create', index configs). Indexes dbt didn't
+     create (by hand, or in a hook) are left alone; the materialization's create_indexes
+     later finds the configured ones and skips them. --#}
+{% macro motherduck__mv_index_plan(relation) %}
+  {#-- (signature, index config) per configured index; each existing index matches one --#}
+  {% set missing = [] %}
+  {% for index_dict in config.get('indexes', default=[]) or [] %}
+    {% set index_config = adapter.parse_index(index_dict) %}
+    {% do missing.append((api.Relation.index_signature(index_config.columns, index_config.unique), index_dict)) %}
+  {% endfor %}
+  {% set drop = [] %}
+  {% for index in motherduck__existing_indexes(relation) %}
+    {% set match = missing | selectattr(0, 'equalto', index['signature']) | first %}
+    {% if match %}
+      {% do missing.remove(match) %}
+    {% elif modules.re.fullmatch('[0-9a-f]{32}', index['name']) %}
+      {#-- dbt names its indexes with an md5 (see MotherDuckIndexConfig.render) --#}
+      {% do drop.append(index['name']) %}
+    {% endif %}
+  {% endfor %}
+  {{ return({'drop': drop, 'create': missing | map(attribute=1) | list}) }}
+{% endmacro %}
+
+{% macro motherduck__mv_apply_index_plan(relation, plan) %}
+  {% for name in plan['drop'] %}
+    {% call statement('mv_reload_drop_index', auto_begin=False) -%}
+      drop index {{ adapter.quote(relation.database) }}.{{ adapter.quote(relation.schema) }}.{{ adapter.quote(name) }}
+    {%- endcall %}
+  {% endfor %}
+  {% for index_dict in plan['create'] %}
+    {% call statement('mv_reload_create_index', auto_begin=False) -%}
+      {{ get_create_index_sql(relation, index_dict) }}
+    {%- endcall %}
+  {% endfor %}
+{% endmacro %}
+
+{#-- The column lists of the new UNIQUE indexes in `index_dicts` that the table's current rows
+     violate. Only indexes over existing plain columns are checked: on a new column the
+     current rows are NULL, which a unique index allows. --#}
+{% macro motherduck__mv_violated_unique_indexes(relation, index_dicts, old_columns) %}
+  {% set violated = [] %}
+  {% for index_dict in index_dicts %}
+    {% set index_config = adapter.parse_index(index_dict) %}
+    {% set names = [] %}
+    {% for c in index_config.columns %}
+      {% set name = c | trim %}
+      {% if name.startswith('"') and name.endswith('"') %}{% set name = name[1:-1] %}{% endif %}
+      {% if modules.re.fullmatch('[A-Za-z_][A-Za-z0-9_]*', name) and name | lower in old_columns %}
+        {% do names.append(adapter.quote(old_columns[name | lower]['name'])) %}
+      {% endif %}
+    {% endfor %}
+    {% if index_config.unique and names and names | length == index_config.columns | length %}
+      {% call statement('mv_unique_index_check', fetch_result=True, auto_begin=False) %}
+        select count(*) from (
+          select 1 from {{ relation }}
+          where {{ names | join(' is not null and ') }} is not null
+          group by {{ names | join(', ') }} having count(*) > 1
+        )
+      {% endcall %}
+      {% if load_result('mv_unique_index_check').table[0][0] > 0 %}
+        {% do violated.append(index_config.columns) %}
+      {% endif %}
+    {% endif %}
+  {% endfor %}
+  {{ return(violated) }}
+{% endmacro %}
+
 {#-- The tables whose foreign keys reference `relation` (DuckDB foreign keys stay within a
      schema). --#}
 {% macro motherduck__mv_foreign_key_dependents(relation) %}
-  {% call statement('mv_foreign_key_dependents', fetch_result=True) %}
+  {% call statement('mv_foreign_key_dependents', fetch_result=True, auto_begin=False) %}
     select distinct table_name from duckdb_constraints()
     where constraint_type = 'FOREIGN KEY'
       and lower(database_name) = lower({{ motherduck__mv_sql_string(relation.database) }})
@@ -663,16 +834,22 @@ drop trigger if exists {{ adapter.quote(t['trigger_name']) }} on {{ api.Relation
     and lower(schema_name) = lower({{ motherduck__mv_sql_string(relation.schema) }})
     and lower(table_name) = lower({{ motherduck__mv_sql_string(relation.identifier) }})
   {% endset %}
-  {% call statement('mv_table_columns', fetch_result=True) %}
+  {% call statement('mv_table_columns', fetch_result=True, auto_begin=False) %}
     select column_name, data_type, column_default, is_nullable
     from duckdb_columns() where {{ where }}
     order by column_index
   {% endcall %}
+  {#-- duckdb_columns() leaves out collations; they're read from the CREATE statement --#}
+  {% call statement('mv_table_sql', fetch_result=True, auto_begin=False) %}
+    select sql from duckdb_tables() where {{ where }}
+  {% endcall %}
+  {% set table_sql = load_result('mv_table_sql').table %}
+  {% set collations = api.Relation.column_collations(table_sql[0][0] if table_sql | length > 0 else none) %}
   {% set columns = {} %}
   {% for row in load_result('mv_table_columns').table %}
-    {% do columns.update({row[0] | lower: {'name': row[0], 'data_type': row[1], 'default': row[2], 'nullable': row[3]}}) %}
+    {% do columns.update({row[0] | lower: {'name': row[0], 'data_type': row[1], 'default': row[2], 'nullable': row[3], 'collation': collations.get(row[0] | lower)}}) %}
   {% endfor %}
-  {% call statement('mv_table_constraints', fetch_result=True) %}
+  {% call statement('mv_table_constraints', fetch_result=True, auto_begin=False) %}
     {#-- A foreign key's columns keep their order, paired with the referenced columns --#}
     select constraint_type || ' ' || coalesce(expression, '') || ' '
              || case when constraint_type = 'FOREIGN KEY'
@@ -685,6 +862,25 @@ drop trigger if exists {{ adapter.quote(t['trigger_name']) }} on {{ api.Relation
   {% set constraints = [] %}
   {% for row in load_result('mv_table_constraints').table %}{% do constraints.append(row[0]) %}{% endfor %}
   {{ return({'columns': columns, 'constraints': constraints}) }}
+{% endmacro %}
+
+{#-- Called before `relation` is dropped or renamed away (a view or seed replaces it), which
+     would silently drop the triggers on it, or fail since DuckDB can't rename a table with
+     triggers: drops its own triggers if it's a materialized_view, and detaches the views
+     that read it, with a warning. --#}
+{% macro motherduck__mv_prepare_drop(relation, reason=none) %}
+  {% if relation is none or not (relation.is_table or relation.is_materialized_view) or not adapter.mv_triggers_may_exist() %}
+    {{ return(none) }}
+  {% endif %}
+  {% set found = motherduck__mv_triggers_for_and_on(relation) %}
+  {% if found['for'] or found['on'] %}
+    {% do adapter.ensure_transaction() %}
+  {% endif %}
+  {% do motherduck__drop_mv_triggers(found['for']) %}
+  {% set triggers = found['on'] %}
+  {% if triggers %}
+    {% do motherduck__mv_detach(relation, triggers, reason or (relation ~ " is dropped")) %}
+  {% endif %}
 {% endmacro %}
 
 {#-- Drops the views' triggers on every upstream, not just `relation`. --#}

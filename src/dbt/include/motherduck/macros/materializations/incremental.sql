@@ -89,11 +89,12 @@
   {% if rename_intermediate %}
     {{ adapter.rename_relation(intermediate_relation, target_relation) }}
   {% elif existing_relation and full_refresh_mode %}
-    {% do drop_indexes_on_relation(target_relation) %}
-    {#-- A table with materialized_view triggers can't be renamed; it may be reloaded in place instead --#}
+    {#-- A table with materialized_view triggers can't be renamed; it may be reloaded in place
+         instead, which keeps the table's indexes --#}
     {% if motherduck__mv_prepare_replace(existing_relation, intermediate_relation) %}
       {% do to_drop.append(intermediate_relation) %}
     {% else %}
+      {% do drop_indexes_on_relation(target_relation) %}
       {% do adapter.rename_relation(target_relation, backup_relation) %}
       {% do adapter.rename_relation(intermediate_relation, target_relation) %}
       {% do to_drop.append(backup_relation) %}

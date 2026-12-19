@@ -3,6 +3,9 @@ from .materialized_view import (
     MotherDuckMaterializedViewConfig,
     MotherDuckMaterializedViewConfigChangeset,
     MotherDuckMaterializedViewSettings,
+    column_collations,
+    index_signature,
+    strip_trailing_semicolons,
 )
 
 __all__ = [
@@ -10,4 +13,7 @@ __all__ = [
     "MotherDuckMaterializedViewConfig",
     "MotherDuckMaterializedViewConfigChangeset",
     "MotherDuckMaterializedViewSettings",
+    "column_collations",
+    "index_signature",
+    "strip_trailing_semicolons",
 ]

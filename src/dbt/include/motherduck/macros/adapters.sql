@@ -124,13 +124,15 @@ def materialize(df, con):
 {%- endmacro %}
 
 {#-- Renaming a materialized_view's table (to back it up) ends it: its triggers are named
-     for the old name and write into it, so they go first. --#}
+     for the old name and write into it, so they go first (motherduck__mv_prepare_drop). --#}
 {% macro motherduck__rename_relation(from_relation, to_relation) -%}
   {% set target_name = adapter.quote_as_configured(to_relation.identifier, 'identifier') %}
   {% set relation_type = to_relation.type %}
-  {% if from_relation.is_materialized_view %}
-    {% do motherduck__drop_mv_triggers(motherduck__get_mv_triggers_for(from_relation)) %}
-  {% endif %}
+  {#-- DuckDB won't rename a table with triggers on it. The table and incremental
+       materializations reload a watched table in place or detach its views before they
+       rename it; a view replacing a table (dbt's view materialization) gets here. (This
+       macro runs without the model's context, so it can't say what replaces it.) --#}
+  {% do motherduck__mv_prepare_drop(from_relation, from_relation ~ " is replaced by another relation (dbt renames it to " ~ target_name ~ " and drops it)") %}
   {% if relation_type == 'materialized_view' %}{% set relation_type = 'table' %}{% endif %}
   {% call statement('rename_relation') -%}
     alter {{ relation_type }} {{ from_relation }} rename to {{ target_name }}
@@ -377,6 +379,17 @@ def materialize(df, con):
   {{ return(default__reset_csv_table(model, full_refresh, old_relation, agate_table)) }}
 {% endmacro %}
 
+{#-- dbt's seed only resets an existing *table*; a materialized_view (a table in DuckDB)
+     replaced by a seed lands here, so drop it and its triggers first --#}
+{% macro motherduck__create_csv_table(model, agate_table) %}
+  {%- set existing = adapter.get_relation(database=this.database, schema=this.schema, identifier=this.identifier) -%}
+  {%- if existing is not none and existing.is_materialized_view -%}
+    {%- do motherduck__mv_prepare_drop(existing) -%}
+    {%- do adapter.drop_relation(existing) -%}
+  {%- endif -%}
+  {{ return(default__create_csv_table(model, agate_table)) }}
+{% endmacro %}
+
 {% macro motherduck__current_timestamp() -%}
   now()
 {%- endmacro %}
@@ -408,6 +421,43 @@ def materialize(df, con):
   "{{ index_name }}"
   on {{ relation }}
   ({{ comma_separated_columns }});
+{%- endmacro %}
+
+{#-- The indexes on `relation`: [{'name', 'signature'}] (see MotherDuckRelation.index_signature) --#}
+{% macro motherduck__existing_indexes(relation) %}
+  {% call statement('get_index_signatures', fetch_result=True, auto_begin=False) %}
+    SELECT index_name, is_unique, expressions
+    FROM duckdb_indexes()
+    WHERE lower(database_name) = lower('{{ relation.database | replace("'", "''") }}')
+      AND lower(schema_name) = lower('{{ relation.schema | replace("'", "''") }}')
+      AND lower(table_name) = lower('{{ relation.identifier | replace("'", "''") }}')
+  {% endcall %}
+  {% set indexes = [] %}
+  {% for row in load_result('get_index_signatures').table %}
+    {% do indexes.append({'name': row[0], 'signature': api.Relation.index_signature(row[2] or '', row[1])}) %}
+  {% endfor %}
+  {{ return(indexes) }}
+{% endmacro %}
+
+{#-- dbt's default, except that an index the table already has is kept rather than created
+     again: a table reloaded in place (see motherduck__mv_prepare_replace) keeps its indexes. --#}
+{% macro motherduck__create_indexes(relation) -%}
+  {%- set _indexes = config.get('indexes', default=[]) -%}
+  {%- if not _indexes -%}{{ return(none) }}{%- endif -%}
+  {%- set existing = motherduck__existing_indexes(relation) | map(attribute='signature') | list -%}
+  {% for _index_dict in _indexes %}
+    {%- set index_config = adapter.parse_index(_index_dict) -%}
+    {%- set signature = api.Relation.index_signature(index_config.columns, index_config.unique) -%}
+    {#-- Each existing index matches one configured index, so a repeated one is still created --#}
+    {% if signature in existing %}
+      {% do existing.remove(signature) %}
+    {% else %}
+      {% set create_index_sql = get_create_index_sql(relation, _index_dict) %}
+      {% if create_index_sql %}
+        {% do run_query(create_index_sql) %}
+      {% endif %}
+    {% endif %}
+  {% endfor %}
 {%- endmacro %}
 
 {% macro drop_indexes_on_relation(relation) -%}

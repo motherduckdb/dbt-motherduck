@@ -47,6 +47,138 @@ def trigger_ops(refresh_strategy: str) -> tuple[str, ...]:
 VALID_TRIGGER_OPS = tuple(frozenset(trigger_ops(s)) for s in REFRESH_STRATEGIES)
 
 
+def index_signature(columns: Any, unique: Any) -> str:
+    """Compares a configured index ({columns, unique}) with one in duckdb_indexes(), whose
+    expressions come back as '[a, b]': case, quotes and spacing are ignored."""
+    if isinstance(columns, str):
+        text = columns.strip()
+        if text.startswith("[") and text.endswith("]"):
+            text = text[1:-1]
+    else:
+        text = ",".join(str(c) for c in columns)
+    normalized = "".join(ch for ch in text.lower() if ch not in ' "\t\n')
+    return ("unique:" if unique else "index:") + normalized
+
+
+def _split_top_level(text: str) -> list[str]:
+    """Split on commas outside parentheses and quotes."""
+    parts: list[str] = []
+    depth, quote, start = 0, None, 0
+    for i, ch in enumerate(text):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return parts
+
+
+def _words(text: str) -> list[str]:
+    """Identifiers and quoted identifiers, outside parentheses and string literals."""
+    words: list[str] = []
+    i, depth = 0, 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "'":
+            end = text.find("'", i + 1)
+            i = len(text) if end == -1 else end + 1
+        elif ch == '"':
+            end = i + 1
+            while True:
+                end = text.find('"', end)
+                if end == -1 or text[end + 1 : end + 2] != '"':
+                    break
+                end += 2
+            end = len(text) if end == -1 else end
+            if depth == 0:
+                words.append(text[i + 1 : end].replace('""', '"'))
+            i = end + 1
+        elif ch == "(":
+            depth += 1
+            i += 1
+        elif ch == ")":
+            depth -= 1
+            i += 1
+        elif ch.isalnum() or ch == "_":
+            end = i
+            while end < len(text) and (text[end].isalnum() or text[end] in "_."):
+                end += 1
+            if depth == 0:
+                words.append(text[i:end])
+            i = end
+        else:
+            i += 1
+    return words
+
+
+def column_collations(create_sql: str | None) -> dict[str, str]:
+    """Lowercased column name -> COLLATE clause, from duckdb_tables().sql (duckdb_columns()
+    doesn't report collations)."""
+    if not create_sql:
+        return {}
+    start = create_sql.find("(")
+    end = create_sql.rfind(")")
+    if start == -1 or end <= start:
+        return {}
+    result = {}
+    for part in _split_top_level(create_sql[start + 1 : end]):
+        words = _words(part)
+        for i, word in enumerate(words[1:-1], start=1):
+            if word.upper() == "COLLATE":
+                result[words[0].lower()] = words[i + 1].lower()
+                break
+    return result
+
+
+def strip_trailing_semicolons(sql: str) -> str:
+    """Drop trailing ';'s and any whitespace or comments after them, since the SQL is
+    embedded in trigger statements. A single scan that skips quoted strings, quoted
+    identifiers and comments, so a ';' or '--' inside a literal isn't taken for one (and no
+    backtracking regex)."""
+    n = len(sql)
+    first_semi: int | None = None  # the first ';' after the last code
+    i = 0
+    while i < n:
+        ch = sql[i]
+        if ch in "'\"" or sql.startswith("$$", i):
+            quote = "$$" if ch == "$" else ch
+            j = i + len(quote)
+            while True:
+                k = sql.find(quote, j)
+                if k == -1:
+                    k = n
+                    break
+                if quote != "$$" and sql.startswith(quote, k + 1):
+                    j = k + 2  # doubled quote
+                    continue
+                break
+            i = min(n, k + len(quote))
+            first_semi = None
+        elif sql.startswith("--", i):
+            k = sql.find("\n", i)
+            i = n if k == -1 else k + 1
+        elif sql.startswith("/*", i):
+            k = sql.find("*/", i + 2)
+            i = n if k == -1 else k + 2
+        elif ch == ";":
+            if first_semi is None:
+                first_semi = i
+            i += 1
+        else:
+            if not ch.isspace():
+                first_semi = None
+            i += 1
+    return (sql[:first_semi] if first_semi is not None else sql).strip()
+
+
 def _normalize_index(raw: Any) -> str:
     """An `indexes` entry as a stable string: "[unique ]col1,col2"."""
     if not isinstance(raw, dict) or not raw.get("columns"):
@@ -184,12 +316,22 @@ class MotherDuckMaterializedViewConfig(RelationConfigBase):
 
     @property
     def definition_hash(self) -> str:
-        names = ",".join(sorted(str(u).lower() for u in self.upstreams))
+        # Unquoted: a relation dbt created this run renders with the project's quoting,
+        # one read from the catalog quoted
+        names = ",".join(
+            sorted(
+                f"{u.database}.{u.schema}.{u.identifier}".lower()
+                for u in self.upstreams
+            )
+        )
         return _md5(f"{FORMAT_VERSION}|{names}|{self.sql}")[:8]
 
     @property
     def settings_hash(self) -> str:
-        keyed = ",".join(sorted(k.lower() for k in self.keyed_upstreams))
+        # Unquoted, as in definition_hash
+        keyed = ",".join(
+            sorted(k.replace('"', "").lower() for k in self.keyed_upstreams)
+        )
         value = f"{self.refresh}|{self.refresh_strategy}|{','.join(self.refresh_key)}|{keyed}"
         # Only when set, so views without indexes keep the hash they were built with
         if self.settings.indexes:
@@ -260,7 +402,9 @@ def _complete(tables: list[str], parsed: list[MaterializedViewTrigger | None]) -
 
 
 def _normalize(columns: Iterable[tuple[str, str]]) -> list[tuple[str, str]]:
-    return [(name.lower(), dtype.lower()) for name, dtype in columns]
+    # Sorted: an enforced contract creates the table in the YAML's column order, and the
+    # refresh SQL inserts by column name, so only the set of columns matters
+    return sorted((name.lower(), dtype.lower()) for name, dtype in columns)
 
 
 @dataclass(frozen=True, eq=True, unsafe_hash=True)
