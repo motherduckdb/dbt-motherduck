@@ -35,12 +35,12 @@ dwh:
 
 ## Documentation
 
-- [Connection](docs/connection.md): profiles, single attach mode, database discovery, and settings.
-- [Incremental models](docs/incremental-models.md): strategies and timestamp-based pruning.
-- [DuckLake](docs/ducklake.md): partitioning, sort order, and supported options.
-- [Reading and writing external files](docs/external-files.md): remote sources and exports.
-- [Python models](docs/python-models.md): running models on MotherDuck Flights.
-- [Coming from dbt-duckdb](docs/coming-from-dbt-duckdb.md): overview of the few caveats that might impact you if you are migrating a project from `dbt-duckdb`.
+- [Connection configuration](docs/connection.md).
+- [Incremental models](docs/incremental-models.md).
+- [DuckLake](docs/ducklake.md).
+- [Reading and writing external files](docs/external-files.md).
+- [Python models as MotherDuck Flights](docs/python-models.md).
+- [Coming from dbt-duckdb](docs/coming-from-dbt-duckdb.md).
 
 For general dbt concepts, project configuration, and commands, see the [dbt documentation](https://docs.getdbt.com/docs/introduction).
 For MotherDuck SQL and platform features, see the [MotherDuck documentation](https://motherduck.com/docs/).

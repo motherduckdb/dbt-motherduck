@@ -1,4 +1,4 @@
-# Connection
+# Connection configuration
 
 `dbt-motherduck` connects to MotherDuck's [Postgres endpoint](https://motherduck.com/docs/key-tasks/authenticating-and-connecting-to-motherduck/postgres-endpoint/).
 
